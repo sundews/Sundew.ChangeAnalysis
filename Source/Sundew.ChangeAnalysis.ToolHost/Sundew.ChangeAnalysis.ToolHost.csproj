@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- What the tools of Sundew.ChangeAnalysis share. It is built into each tool and is not a package of its own. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Sundew.Base.Collections.Immutable" />
+    <PackageReference Include="Sundew.Base.Primitives" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis\Sundew.ChangeAnalysis.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Sundew.ChangeAnalysis.Impact.Tool" />
+  </ItemGroup>
+
+</Project>

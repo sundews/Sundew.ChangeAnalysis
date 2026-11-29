@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
+    <Description>Git as the source of changes for Sundew.ChangeAnalysis: the delta of one or more commits, or of the working tree.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Sundew.Base.Collections.Immutable" />
+    <PackageReference Include="Sundew.Base.Primitives" />
+    <PackageReference Include="Sundew.DiscriminatedUnions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis\Sundew.ChangeAnalysis.csproj" />
+  </ItemGroup>
+
+</Project>

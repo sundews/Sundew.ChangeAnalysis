@@ -1,0 +1,149 @@
+﻿// --------------------------------------------------------------------------------------------------------------------
+// <copyright file="TestApi.cs" company="Sundews">
+// Copyright (c) Sundews. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+// --------------------------------------------------------------------------------------------------------------------
+
+namespace Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
+
+using System;
+using System.Collections.Generic;
+using System.Collections.Immutable;
+using System.IO;
+using System.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+
+/// <summary>
+/// Compiles sources that are kept in memory against the framework the tests run on, and compares the public API of two of them:
+/// as the assemblies of their compilations, and as the assemblies that are built from the compilations and read back.
+/// </summary>
+internal static class TestApi
+{
+    /// <summary>
+    /// The name of the assembly of a source, unless another one is asked for.
+    /// </summary>
+    public const string AssemblyName = "Library";
+
+    private const string TrustedPlatformAssemblies = "TRUSTED_PLATFORM_ASSEMBLIES";
+    private const string CommonSource = """
+        global using System;
+        global using System.Collections.Generic;
+        global using System.ComponentModel;
+        global using System.Diagnostics;
+        global using System.Diagnostics.CodeAnalysis;
+        global using System.Runtime.CompilerServices;
+        global using System.Runtime.InteropServices;
+        global using System.Runtime.Versioning;
+        global using System.Threading.Tasks;
+        """;
+
+    private static readonly CSharpParseOptions ParseOptions = CSharpParseOptions.Default.WithLanguageVersion(LanguageVersion.Preview);
+
+    private static readonly CSharpCompilationOptions CompilationOptions = new(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true);
+
+    /// <summary>
+    /// Gets the references to the assemblies of the framework the tests run on.
+    /// </summary>
+    public static ImmutableArray<MetadataReference> FrameworkReferences { get; } =
+        ((string)AppContext.GetData(TrustedPlatformAssemblies)!).Split(Path.PathSeparator).Select(x => (MetadataReference)MetadataReference.CreateFromFile(x)).ToImmutableArray();
+
+    /// <summary>
+    /// Compares the two sources of a case as compilations and as assemblies.
+    /// </summary>
+    /// <param name="apiCase">The case.</param>
+    /// <param name="options">The options of the comparison, or <c>null</c> for the default options.</param>
+    /// <returns>The findings of both comparisons, each as the id of its rule and the id of its symbol.</returns>
+    public static (IReadOnlyList<string> FromSources, IReadOnlyList<string> FromAssemblies) Compare(ApiCase apiCase, ApiComparisonOptions? options = null)
+    {
+        var baseCompilation = Compile(apiCase.Before);
+        var compilation = Compile(apiCase.After);
+        return (
+            Format(ApiComparer.Compare(baseCompilation.Assembly, compilation.Assembly, options)),
+            Format(ApiComparer.Compare(Load(Emit(baseCompilation)), Load(Emit(compilation)), options)));
+    }
+
+    /// <summary>
+    /// Compiles a source. The line endings of the source are those of the files of the tests, which depend on how they were checked out.
+    /// </summary>
+    /// <param name="source">The source.</param>
+    /// <param name="assemblyName">The name of the assembly.</param>
+    /// <param name="references">The assemblies that the source uses besides the framework.</param>
+    /// <returns>The compilation.</returns>
+    public static CSharpCompilation Compile(string source, string assemblyName = AssemblyName, params MetadataReference[] references)
+    {
+        return Compile(source, assemblyName, CompilationOptions, references);
+    }
+
+    /// <summary>
+    /// Compiles a source into an assembly that has a strong name. The assembly gets the public key and no signature, which is enough to compare it.
+    /// </summary>
+    /// <param name="source">The source.</param>
+    /// <param name="publicKey">The public key.</param>
+    /// <returns>The compilation.</returns>
+    public static CSharpCompilation CompileWithStrongName(string source, ImmutableArray<byte> publicKey)
+    {
+        return Compile(source, AssemblyName, CompilationOptions.WithCryptoPublicKey(publicKey).WithPublicSign(true));
+    }
+
+    /// <summary>
+    /// Builds the assembly of a compilation.
+    /// </summary>
+    /// <param name="compilation">The compilation.</param>
+    /// <returns>The assembly.</returns>
+    public static byte[] Emit(CSharpCompilation compilation)
+    {
+        using var stream = new MemoryStream();
+        var result = compilation.Emit(stream);
+        if (!result.Success)
+        {
+            throw new InvalidOperationException($"The assembly could not be built:{Environment.NewLine}{string.Join(Environment.NewLine, result.Diagnostics)}");
+        }
+
+        return stream.ToArray();
+    }
+
+    /// <summary>
+    /// Reads an assembly that was built, with all of its members, so that a member that became internal can be told from one that was removed.
+    /// </summary>
+    /// <param name="assembly">The assembly.</param>
+    /// <param name="references">The assemblies that the assembly uses besides the framework.</param>
+    /// <returns>The symbol of the assembly.</returns>
+    public static IAssemblySymbol Load(byte[] assembly, params MetadataReference[] references)
+    {
+        return Load(assembly, MetadataImportOptions.All, references);
+    }
+
+    /// <summary>
+    /// Reads an assembly that was built.
+    /// </summary>
+    /// <param name="assembly">The assembly.</param>
+    /// <param name="importOptions">Which of the members of the assembly are read.</param>
+    /// <param name="references">The assemblies that the assembly uses besides the framework.</param>
+    /// <returns>The symbol of the assembly.</returns>
+    public static IAssemblySymbol Load(byte[] assembly, MetadataImportOptions importOptions, params MetadataReference[] references)
+    {
+        var reference = MetadataReference.CreateFromImage(assembly);
+        var compilation = CSharpCompilation.Create("Host", [], FrameworkReferences.AddRange(references).Add(reference), CompilationOptions.WithMetadataImportOptions(importOptions));
+        return (IAssemblySymbol)compilation.GetAssemblyOrModuleSymbol(reference)!;
+    }
+
+    public static IReadOnlyList<string> Format(ApiComparison comparison)
+    {
+        return comparison.Findings.Select(x => $"{x.Rule.Id} {x.SymbolId}").ToList();
+    }
+
+    private static CSharpCompilation Compile(string source, string assemblyName, CSharpCompilationOptions options, params MetadataReference[] references)
+    {
+        var syntaxTrees = new[] { source, CommonSource }.Select((x, index) => CSharpSyntaxTree.ParseText(x.ReplaceLineEndings(), ParseOptions, $"{assemblyName}{index}.cs"));
+        var compilation = CSharpCompilation.Create(assemblyName, syntaxTrees, FrameworkReferences.AddRange(references), options);
+        var errors = compilation.GetDiagnostics().Where(x => x.Severity == DiagnosticSeverity.Error).ToList();
+        if (errors.Count > 0)
+        {
+            throw new InvalidOperationException($"The source does not compile:{Environment.NewLine}{string.Join(Environment.NewLine, errors)}{Environment.NewLine}{source}");
+        }
+
+        return compilation;
+    }
+}

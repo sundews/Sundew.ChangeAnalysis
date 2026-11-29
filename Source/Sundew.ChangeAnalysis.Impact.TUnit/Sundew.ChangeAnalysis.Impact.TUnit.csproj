@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
+    <Description>TUnit tests as the entry points for Sundew.ChangeAnalysis.Impact: finds the tests that are impacted by a set of source changes, in the assemblies that a build compiled or in Roslyn compilations.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="Mono.Cecil" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.Cecil\Sundew.ChangeAnalysis.Impact.Cecil.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact\Sundew.ChangeAnalysis.Impact.csproj" />
+  </ItemGroup>
+
+</Project>

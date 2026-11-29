@@ -1,0 +1,101 @@
+﻿// --------------------------------------------------------------------------------------------------------------------
+// <copyright file="GitChangeSourcePlugin.cs" company="Sundews">
+// Copyright (c) Sundews. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+// --------------------------------------------------------------------------------------------------------------------
+
+[assembly: Sundew.ChangeAnalysis.Plugins.ChangeSourcePlugin(Sundew.ChangeAnalysis.Git.GitChangeSourcePlugin.PluginScheme, typeof(Sundew.ChangeAnalysis.Git.GitChangeSourcePlugin))]
+
+namespace Sundew.ChangeAnalysis.Git;
+
+using System;
+using System.IO;
+using Sundew.Base;
+using Sundew.ChangeAnalysis.Changes;
+using Sundew.ChangeAnalysis.Plugins;
+
+/// <summary>
+/// Git as the change source of a tool, chosen with <c>--since git#&lt;value&gt;</c> or a value on its own.
+/// The changes are those between the files on disk, committed or not, and a commit, because the files on disk are what the assemblies were compiled from.
+/// The value says which commit:
+/// <list type="bullet">
+/// <item>A revision on its own, such as <c>origin/main</c>: the commit where the history of the revision and that of the checked out commit part.
+/// That gives what a branch changed since it left the other one, whatever has happened there since.</item>
+/// <item><c>commit:</c> and a revision: that commit itself, also when it is not on the history of the checked out commit, such as a release that was made from another branch.</item>
+/// <item><c>tag:</c> and a pattern, such as <c>tag:v*</c>: the latest tag that matches the pattern and is on the history of the checked out commit, such as the last release.</item>
+/// </list>
+/// </summary>
+public sealed class GitChangeSourcePlugin : IChangeSourcePlugin
+{
+    /// <summary>
+    /// The scheme that chooses git.
+    /// </summary>
+    public const string PluginScheme = "git";
+
+    /// <summary>
+    /// What a value starts with when its revision is the commit itself, and not where the histories part.
+    /// </summary>
+    public const string CommitPrefix = "commit:";
+
+    /// <summary>
+    /// What a value starts with when it is a pattern for the name of a tag.
+    /// </summary>
+    public const string TagPrefix = "tag:";
+
+    private const string GitDirectoryName = ".git";
+
+    /// <inheritdoc/>
+    public string? GetRootDirectory(string path)
+    {
+        // The directory of a repository has .git as a directory, and a worktree or a submodule has it as a file.
+        for (var directory = Path.GetFullPath(path); !string.IsNullOrEmpty(directory); directory = Path.GetDirectoryName(directory))
+        {
+            var gitPath = Path.Combine(directory, GitDirectoryName);
+            if (Directory.Exists(gitPath) || File.Exists(gitPath))
+            {
+                return directory;
+            }
+        }
+
+        return null;
+    }
+
+    /// <inheritdoc/>
+    public R<IChangeSource, string> Create(string value, string path)
+    {
+        if (value.Length == 0)
+        {
+            return R.Error($"A git revision is required after '{PluginScheme}#'.");
+        }
+
+        GitChangeSelection selection;
+        if (value.StartsWith(TagPrefix, StringComparison.Ordinal))
+        {
+            var tagPattern = value[TagPrefix.Length..];
+            if (tagPattern.Length == 0)
+            {
+                return R.Error($"A pattern for the name of a tag is required after '{TagPrefix}'.");
+            }
+
+            selection = new GitWorkingTreeSinceTag(tagPattern);
+        }
+        else if (value.StartsWith(CommitPrefix, StringComparison.Ordinal))
+        {
+            var revision = value[CommitPrefix.Length..];
+            if (revision.Length == 0)
+            {
+                return R.Error($"A git revision is required after '{CommitPrefix}'.");
+            }
+
+            selection = new GitWorkingTree(revision);
+        }
+        else
+        {
+            selection = new GitWorkingTree(value, true, true);
+        }
+
+        IChangeSource changeSource = new GitChangeSource(path, selection);
+        return R.Success(changeSource);
+    }
+}

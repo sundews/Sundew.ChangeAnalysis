@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The tool is built first: the tests run it on the assemblies of a sample solution. -->
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.Tool\Sundew.ChangeAnalysis.Impact.Tool.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" Private="false" />
+    <!-- The plugin that the tests give the tool, which must not be part of the tests. -->
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin\Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" Private="false" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Git\Sundew.ChangeAnalysis.Git.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.Cecil\Sundew.ChangeAnalysis.Impact.Cecil.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.TUnit\Sundew.ChangeAnalysis.Impact.TUnit.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact\Sundew.ChangeAnalysis.Impact.csproj" />
+  </ItemGroup>
+
+  <!--
+    Where the tests find the tool.
+    The path is written with the separator that every platform takes, because it is text to the build and a path to the tests.
+  -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>ToolPath</_Parameter1>
+      <_Parameter2>$(MSBuildThisFileDirectory)../Sundew.ChangeAnalysis.Impact.Tool/bin/$(Configuration)/net10.0/Sundew.ChangeAnalysis.Impact.Tool.dll</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>SamplePluginPath</_Parameter1>
+      <_Parameter2>$(MSBuildThisFileDirectory)../Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin/bin/$(Configuration)/net10.0/Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin.dll</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Update="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>

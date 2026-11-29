@@ -1,0 +1,21 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="AwesomeAssertions" Version="9.6.0" />
+    <PackageVersion Include="coverlet.collector" Version="10.1.1" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.NetAnalyzers" Version="11.0.100" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="11.0.100" />
+    <PackageVersion Include="Mono.Cecil" Version="0.11.6" />
+    <PackageVersion Include="PolySharp" Version="1.17.1" />
+    <PackageVersion Include="StyleCop.Analyzers" Version="1.3.180" />
+    <PackageVersion Include="Sundew.Base.Collections.Immutable" Version="18.0.0" />
+    <PackageVersion Include="Sundew.Base.Primitives" Version="18.0.0" />
+    <PackageVersion Include="Sundew.DiscriminatedUnions" Version="7.0.0" />
+    <PackageVersion Include="Sundew.Packaging.Publish" Version="10.0.17" />
+    <PackageVersion Include="TUnit" Version="1.85.0" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
+    <Description>Impact analysis for C#: finds the entry points, such as tests, that are impacted by a set of source changes.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CodeAnalysis.CSharp" />
+    <PackageReference Include="Sundew.Base.Collections.Immutable" />
+    <PackageReference Include="Sundew.Base.Primitives" />
+    <PackageReference Include="Sundew.DiscriminatedUnions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis\Sundew.ChangeAnalysis.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,34 @@
+<Solution>
+  <Folder Name="/Build/">
+    <File Path="../.github/workflows/dotnet.yml" />
+    <File Path="../.gitignore" />
+    <File Path="../README.md" />
+    <File Path=".editorconfig" />
+    <File Path="Build/stylecop.json" />
+    <File Path="Directory.Build.props" />
+    <File Path="Directory.Build.targets" />
+    <File Path="Directory.Packages.props" />
+    <File Path="global.json" />
+    <File Path="NuGet.Config" />
+  </Folder>
+  <Folder Name="/Build/Development/">
+    <File Path="Build/Development/stylecop.json" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="Sundew.ChangeAnalysis.Development.IntegrationTests/Sundew.ChangeAnalysis.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Git.Development.IntegrationTests/Sundew.ChangeAnalysis.Git.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Impact.Development.IntegrationTests/Sundew.ChangeAnalysis.Impact.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Impact.Tool.Development.IntegrationTests/Sundew.ChangeAnalysis.Impact.Tool.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin/Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Impact.TUnit.Development.IntegrationTests/Sundew.ChangeAnalysis.Impact.TUnit.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests/Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests.csproj" />
+  </Folder>
+  <Project Path="Sundew.ChangeAnalysis.Git/Sundew.ChangeAnalysis.Git.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Impact.Cecil/Sundew.ChangeAnalysis.Impact.Cecil.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Impact.Tool/Sundew.ChangeAnalysis.Impact.Tool.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Impact.TUnit/Sundew.ChangeAnalysis.Impact.TUnit.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Impact/Sundew.ChangeAnalysis.Impact.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.ToolHost/Sundew.ChangeAnalysis.ToolHost.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Versioning/Sundew.ChangeAnalysis.Versioning.csproj" />
+  <Project Path="Sundew.ChangeAnalysis/Sundew.ChangeAnalysis.csproj" />
+</Solution>

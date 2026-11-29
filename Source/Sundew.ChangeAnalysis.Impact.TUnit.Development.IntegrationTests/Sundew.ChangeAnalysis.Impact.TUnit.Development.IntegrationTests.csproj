@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Sundew.ChangeAnalysis.Impact.Development.IntegrationTests\AssemblyAnalysis.cs" Link="AssemblyAnalysis.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.Impact.Development.IntegrationTests\FromAssemblies.cs" Link="FromAssemblies.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.Impact.Development.IntegrationTests\IndexedAnalysis.cs" Link="IndexedAnalysis.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.Cecil\Sundew.ChangeAnalysis.Impact.Cecil.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact.TUnit\Sundew.ChangeAnalysis.Impact.TUnit.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Impact\Sundew.ChangeAnalysis.Impact.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Update="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>

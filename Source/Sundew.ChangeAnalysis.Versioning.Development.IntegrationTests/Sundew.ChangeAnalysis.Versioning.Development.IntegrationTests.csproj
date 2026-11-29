@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ApiCompatToolVersion>11.0.100</ApiCompatToolVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
+  </ItemGroup>
+
+  <!--
+    The tool of the .NET SDK that compares assemblies, which a test runs on the cases of the fixtures as a second opinion.
+    It is run from its package, so nothing is installed. The path is text to the build and a path to the tests.
+  -->
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.DotNet.ApiCompat.Tool" Version="[$(ApiCompatToolVersion)]" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>ApiCompatToolPath</_Parameter1>
+      <_Parameter2>$(NuGetPackageRoot)microsoft.dotnet.apicompat.tool/$(ApiCompatToolVersion)/tools/net10.0/any/Microsoft.DotNet.ApiCompat.Tool.dll</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Update="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>
