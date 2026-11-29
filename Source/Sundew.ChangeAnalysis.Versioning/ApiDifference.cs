@@ -11,7 +11,7 @@ using Microsoft.CodeAnalysis;
 
 /// <summary>
 /// A difference between the public API of two versions of an assembly: the version that consumers have, which is the base, and the version that is compared to it.
-/// A difference says what changed and nothing about what that means for a version: <see cref="VersioningRules.GetRule"/> gives the rule that it falls under.
+/// A difference says what changed and nothing about what that means for a version: <see cref="VersioningRules.GetRule(ApiDifference)"/> gives the rule that it falls under.
 /// </summary>
 /// <param name="Symbol">The symbol that the difference is about: as it is after the change, and as it was when the change removed it.</param>
 /// <param name="Message">The message that describes the difference.</param>

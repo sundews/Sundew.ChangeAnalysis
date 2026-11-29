@@ -20,20 +20,29 @@ The tool is built on libraries whose both ends are abstractions, so the analysis
 
 Both ends are [plugins](#plugins) of `sia`: git and TUnit are part of it, and others are given with `--plugins`.
 
-A second analysis is on its way: [the level of a change](#the-level-of-a-change). `Sundew.ChangeAnalysis.Versioning` compares the public API of two versions of an assembly
-and says for each difference whether it is a major, a minor or a patch change. It is a library so far, and a tool is to follow.
+The second analysis is [the level of a change](#the-level-of-a-change): `sva` compares two versions of NuGet packages and says whether the changes are major, minor or patch changes,
+from the public API of their assemblies, their frameworks, dependencies and files. With `--check` it fails when the version of a package is too low for its changes.
+
+```powershell
+sva --packages artifacts --baseline ~/.nuget/packages/shop/1.4.0 --check
+```
+
+```
+major
+```
 
 ## Packages
 
 | Package | Contains |
 | --- | --- |
 | `Sundew.ChangeAnalysis.Impact.Tool` | The `sia` .NET tool: lists the TUnit tests of a test project that are impacted by the changes since a git commit. |
+| `Sundew.ChangeAnalysis.Versioning.Tool` | The `sva` .NET tool: tells whether the changes between two versions of packages are major, minor or patch changes, and checks their versions against it. |
 | `Sundew.ChangeAnalysis` | The core that the analyses share: the abstraction for changes (`IChangeSource`, `ChangeSet`), the contract of a change source plugin, the declarations of a source file and how two versions of it differ (`SourceDeclaration`, `DeclarationChange`), and the source files of a build as its debug information names them. |
 | `Sundew.ChangeAnalysis.Impact` | The impact analysis, the abstraction for entry points, the index of a project, which is what the analysis runs on, and what indexes a Roslyn compilation. |
 | `Sundew.ChangeAnalysis.Impact.Cecil` | `AssemblyCodeBaseLoader`: loads a code base from the assemblies that a build compiled, and the abstraction for the entry points in them. The contract of an entry point plugin. |
 | `Sundew.ChangeAnalysis.Git` | `GitChangeSource`: the delta of one or more commits, of a range of commits or of the working tree. The `git` plugin. |
 | `Sundew.ChangeAnalysis.Impact.TUnit` | TUnit tests as entry points: `TUnitAssemblyEntryPointProvider` finds them in assemblies and `TUnitEntryPointProvider` in compilations, and the filters to run them. The `tunit` plugin. |
-| `Sundew.ChangeAnalysis.Versioning` | `ApiComparer`: compares the public API of two versions of an assembly as Roslyn symbols and gives each difference its rule, and with it its level: major, minor or patch. |
+| `Sundew.ChangeAnalysis.Versioning` | `ApiComparer`: compares the public API of two versions of an assembly as Roslyn symbols and gives each difference its rule, and with it its level: major, minor or patch. `PackageReader` and `PackageComparer`: the same for two versions of a NuGet package, for each of its frameworks, with its dependencies and files. |
 
 ## The sia tool
 
@@ -332,6 +341,101 @@ A declaration is a member, what a type declares outside of its members, or what 
 It is identified by its names and has changed when its tokens have, so whitespace, comments and the place of a declaration in its file make no difference.
 The parse options are those of the project of the file, so that code that a directive disables for the project does not count.
 
+## The sva tool
+
+```powershell
+dotnet tool install --global Sundew.ChangeAnalysis.Versioning.Tool
+```
+
+```
+sva --packages <path> --baseline <path> [--check] [--below-one <mode>] [--result <file>]
+```
+
+| Option | |
+| --- | --- |
+| `--packages` | The packages to compare: a `.nupkg` file, a folder of `.nupkg` files such as the output of `dotnet pack`, or the folder of an extracted package. Symbol packages are not read. Required. |
+| `--baseline` | The packages that consumers have, usually the last release, in the same forms. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. Required. |
+| `--check` | Fails when the version of a package is too low for its changes, see [The check](#the-check). |
+| `--below-one` | What a version below 1.0 needs: `shifted`, the default, one level less, so that a major change needs a new minor version; `strict`, the same as from 1.0. |
+| `--result` | Also writes the result to this file as JSON: the level, the findings and the check of each package. |
+
+The packages are paired by id, and each package is compared with its baseline. The level of the changes goes to the standard output on its own, `major`, `minor`, `patch` or `none`, and nothing else does.
+It is the highest level of all packages, because the packages of a repository share their version. The findings go to the standard error:
+
+```
+Shop 2.0.0 against 1.4.0: major changes; the version declares a major change.
+  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0, netstandard2.0)
+  MI01 minor: The framework net11.0 was added.
+  PA07 patch: The file 'README.md' was changed.
+Versioning: the changes are major, from 1 package compared with the baseline.
+```
+
+A package without a package in the baseline is a first release: it has no level, and when no package has a baseline, nothing is written to the standard output.
+The exit code is 0 when the comparison ran, 1 with an error (SVA1001) when it could not run, such as for a path that does not exist, and 2 when `--check` found a version that is too low.
+
+### What is compared
+For each target framework of either version, the assemblies that code for that framework compiles against in the baseline are compared with those it compiles against now, the ones in `ref/` when the package has them and in `lib/` otherwise.
+So a framework that is replaced by a compatible one, such as `net8.0` by `netstandard2.0`, is compared with the one that replaced it, and a member that only the replaced framework had is reported as removed.
+* **Frameworks.** A framework that no framework of the package is compatible with any more is a major change (MA01). A framework that is added is a minor one (MI01).
+* **Assemblies** are paired by their file names. One that is removed is a major change (MA02), one that is added counts as the types it adds (MI03).
+* **The public API** of each pair of assemblies is compared as [the level of a change](#the-level-of-a-change) describes. A finding for several frameworks is one finding that names them.
+* **Dependencies**, those of the group of the nearest framework, including the shared frameworks of `frameworkReferences`.
+  A dependency whose types are in the public API and that is raised to a new major version is a major change (MA04), because code that uses those types compiles against the new major version.
+  Other dependencies that are added, removed, lowered or raised to a new major version are minor changes (MI02), and one that is raised within its major version is a patch change (PA08), as is any change of a dependency that only the build uses.
+* **Other files and the metadata**, such as the README, the documentation files and the description, are compared by their content: a difference is a patch change (PA07). The commit of the repository is not compared, because it differs in every build.
+
+The assemblies of the dependencies tell their types apart. They are looked for among the packages on the same side, so that the packages of a repository find each other, and in the global packages folder, `NUGET_PACKAGES` or `~/.nuget/packages`.
+Nothing is downloaded: a type of a dependency that is not found is compared by its name, and the dependency is taken to have one assembly of its id.
+The framework is the one that `sva` runs on, so a type that only a newer framework has is compared by its name as well.
+
+What a package has besides its API is not compared: the command line of a .NET tool, the properties, items and targets of MSBuild files, and the diagnostics and the generated code of analyzers.
+A warning (SVA1003) names them, and their level is your call. The bodies of members are not compared either: the assemblies of two builds always differ, so a package base cannot tell a patch change from none.
+
+### The check
+The version of a package declares a level against its baseline: a higher major version declares a major change, a higher minor version a minor one, and a higher patch version a patch change.
+With `--check`, a declared level below the one that the changes need is an error, which names the version to raise to:
+
+```
+Sundew.ChangeAnalysis.Versioning : error SVA1002: The version 1.5.0 of Shop declares a minor change against 1.4.0, and its changes need a major change: raise the version to 2.0.
+```
+
+Declaring more than the changes need is always allowed, and that is how a change of behavior is expressed: raise the version by hand.
+Below 1.0, Semantic Versioning allows anything, and by default a major change needs a new minor version and a minor change a new patch version.
+
+### The result file
+
+```json
+{
+  "level": "major",
+  "check": true,
+  "versionsBelowOne": "shifted",
+  "packages": [
+    {
+      "id": "Shop",
+      "version": "2.0.0",
+      "baseVersion": "1.4.0",
+      "commit": "4f1c2e9a7b",
+      "baseCommit": "9d0e8b1c2a",
+      "level": "major",
+      "requiredLevel": "major",
+      "declaredLevel": "major",
+      "isVersionHighEnough": true,
+      "otherContracts": [],
+      "findings": [
+        { "rule": "MA18", "level": "major", "subject": "M:Shop.Order.Cancel", "message": "The method 'Shop.Order.Cancel()' was removed.", "assembly": "Shop.dll", "frameworks": [ "net10.0", "netstandard2.0" ] }
+      ],
+      "notes": []
+    }
+  ],
+  "packagesWithoutBaseline": [],
+  "baselinePackagesNotFound": []
+}
+```
+
+* `subject`: the documentation comment id of a symbol, or the framework, assembly, dependency, file or metadata element that a finding is about.
+* `notes`: what could not be compared, such as an assembly that could not be read.
+* `packagesWithoutBaseline` and `baselinePackagesNotFound`: the packages that could not be paired.
+
 ## The level of a change
 `Sundew.ChangeAnalysis.Versioning` tells what a change means for the version of a package: is it a major, a minor or a patch change?
 `ApiComparer` compares the public API of two versions of an assembly, the one that consumers have and the one that is to be released, and gives each difference its rule:
@@ -394,6 +498,30 @@ What the comparison does not see is what leaves the public API as it is: the bod
 So the level is a minimum, and `ChangeLevel.None` says that the public API does not differ, not that nothing changed.
 The sources and the assembly that is built from them give the same findings: the tests compare every case both ways and require that.
 As a second opinion they run `Microsoft.DotNet.ApiCompat.Tool`, the tool of the .NET SDK that reports breaking changes, on the same cases. What it reports is a major change here, except where it is known why not.
+
+### Comparing packages
+`PackageReader` reads packages and `PackageComparer` compares two versions of one, which is what `sva` does for each package, see [What is compared](#what-is-compared):
+
+```csharp
+if (PackageReader.ReadPackage("artifacts/Shop.2.0.0.nupkg").TryGet(out var package, out var error) &&
+    PackageReader.ReadPackage("baseline/Shop.1.4.0.nupkg").TryGet(out var basePackage, out error))
+{
+    var options = new PackageComparisonOptions { DependencySources = [new GlobalPackagesFolder(GlobalPackagesFolder.GetDefaultPath())] };
+    var comparison = PackageComparer.Compare(basePackage, package, options);
+    Console.WriteLine($"{comparison.Level}, declared {comparison.DeclaredLevel}, needs {comparison.GetRequiredLevel()}");
+    foreach (var finding in comparison.Findings)
+    {
+        Console.WriteLine($"{finding.Rule.Id} {finding.Subject} {string.Join(", ", finding.Frameworks)}: {finding.Message}");
+    }
+}
+else
+{
+    Console.WriteLine(error.Message);
+}
+```
+
+`PackageReader.Read` reads every package of a folder. An `IPackageSource` finds the dependencies of a package: `PackageSet` among packages that were read, and `GlobalPackagesFolder` in the global packages folder.
+`VersionLevels` gives the level that a version declares against another, and the level that a version below 1.0 needs.
 
 ## How it works
 
@@ -470,6 +598,7 @@ The analysis is conservative where it can be, and reports what it cannot relate 
 
 ## Requirements
 * `sia` needs the .NET 10 runtime or a later one, and the git command line.
+* `sva` needs the .NET 10 runtime or a later one.
 * The libraries need .NET 10 or later.
 * `Sundew.ChangeAnalysis.Git` needs the git command line.
 

@@ -1,24 +1,16 @@
 ﻿// --------------------------------------------------------------------------------------------------------------------
-// <copyright file="PluginKind.cs" company="Sundews">
+// <copyright file="ToolResult.cs" company="Sundews">
 // Copyright (c) Sundews. All rights reserved.
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // --------------------------------------------------------------------------------------------------------------------
 
-namespace Sundew.ChangeAnalysis.Impact.Tool;
+namespace Sundew.ChangeAnalysis.Versioning.Tool.Development.IntegrationTests;
 
 /// <summary>
-/// The kinds of plugin of the tool.
+/// What a run of the tool gave.
 /// </summary>
-internal enum PluginKind
-{
-    /// <summary>
-    /// A change source, chosen with <c>--since</c>.
-    /// </summary>
-    ChangeSource,
-
-    /// <summary>
-    /// A kind of entry point, chosen with <c>--entry-points</c>.
-    /// </summary>
-    EntryPoint,
-}
+/// <param name="ExitCode">The exit code.</param>
+/// <param name="Output">The standard output.</param>
+/// <param name="Error">The standard error.</param>
+public sealed record ToolResult(int ExitCode, string Output, string Error);

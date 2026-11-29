@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <!-- The tool runs on whatever runtime the machine has, which may be newer than the one it targets. -->
+    <RollForward>Major</RollForward>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>sva</ToolCommandName>
+    <!-- Installing the tool creates the command that starts it, on every platform, so it needs no executable of its own. -->
+    <UseAppHost>false</UseAppHost>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <Description>A .NET tool that tells whether the changes between two versions of NuGet packages are major, minor or patch changes, from the public API of their assemblies, their frameworks, dependencies and files, and checks the version of the packages against it.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Sundew.Base.Collections.Immutable" />
+    <PackageReference Include="Sundew.Base.Primitives" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.ToolHost\Sundew.ChangeAnalysis.ToolHost.csproj" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
+  </ItemGroup>
+
+</Project>

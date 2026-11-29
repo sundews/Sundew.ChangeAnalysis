@@ -15,7 +15,9 @@ using System.Threading;
 using System.Threading.Tasks;
 using Sundew.Base;
 using Sundew.ChangeAnalysis.BuildOutput;
+using Sundew.ChangeAnalysis.Git;
 using Sundew.ChangeAnalysis.Impact.Cecil;
+using Sundew.ChangeAnalysis.Impact.TUnit;
 using Sundew.ChangeAnalysis.ToolHost;
 
 /// <summary>
@@ -31,6 +33,7 @@ internal static class Program
     private const string WarningCode = "SIA1003";
     private const string SourceFileExtension = ".cs";
     private const int MaximumFilesInMessage = 5;
+    private static readonly ToolDiagnostics Diagnostics = new("Sundew.ChangeAnalysis.Impact", Console.Error);
 
     /// <summary>
     /// Runs the tool.
@@ -64,7 +67,7 @@ internal static class Program
     private static async Task<int> RunAsync(ToolArguments arguments, CancellationToken cancellationToken)
     {
         // The plugins are chosen before anything is loaded, so that a wrong option fails at once.
-        if (!PluginCatalog.Create(arguments.PluginPaths).TryGet(out var catalog, out var catalogError))
+        if (!PluginCatalog.Create([typeof(GitChangeSourcePlugin).Assembly, typeof(TUnitEntryPointPlugin).Assembly], [PluginKind.ChangeSource, EntryPointPlugins.Kind], arguments.PluginPaths).TryGet(out var catalog, out var catalogError))
         {
             return Fail(catalogError);
         }
@@ -128,7 +131,7 @@ internal static class Program
             var names = string.Join(", ", otherFiles.Take(MaximumFilesInMessage).Select(Path.GetFileName));
             var more = otherFiles.Length > MaximumFilesInMessage ? $" and {otherFiles.Length - MaximumFilesInMessage} more" : string.Empty;
             var subject = otherFiles.Length == 1 ? "1 changed file is not a C# source, so what it impacts" : $"{otherFiles.Length} changed files are not C# sources, so what they impact";
-            Console.Error.WriteLine($"Sundew.ChangeAnalysis.Impact : warning {WarningCode}: {subject} is not known: {names}{more}.");
+            Diagnostics.WriteWarning(WarningCode, $"{subject} is not known: {names}{more}.");
         }
 
         return Succeeded;
@@ -148,7 +151,7 @@ internal static class Program
         foreach (var diagnostic in codeBase.Diagnostics)
         {
             // The format is the one a build recognizes as a warning, so that a build that runs the tool reports it as its own.
-            Console.Error.WriteLine($"Sundew.ChangeAnalysis.Impact : warning {WarningCode}: {diagnostic}");
+            Diagnostics.WriteWarning(WarningCode, diagnostic);
         }
 
         return R.Success(codeBase);
@@ -157,7 +160,7 @@ internal static class Program
     private static int Fail(string message)
     {
         // The format is the one a build recognizes as an error, so that a build that runs the tool reports it as its own.
-        Console.Error.WriteLine($"Sundew.ChangeAnalysis.Impact : error {ErrorCode}: {message}");
+        Diagnostics.WriteError(ErrorCode, message);
         return Failed;
     }
 }

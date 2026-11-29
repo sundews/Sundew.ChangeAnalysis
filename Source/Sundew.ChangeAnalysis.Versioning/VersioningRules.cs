@@ -9,6 +9,7 @@ namespace Sundew.ChangeAnalysis.Versioning;
 
 using Microsoft.CodeAnalysis;
 using Sundew.Base.Collections.Immutable;
+using Sundew.ChangeAnalysis.Versioning.Packaging;
 
 /// <summary>
 /// The rules that give a change its level, and the rule that each difference of the public API falls under.
@@ -277,7 +278,7 @@ public static class VersioningRules
     /// <summary>
     /// Gets the rule for a dependency that is added, removed or raised to a new major version without being part of the public API.
     /// </summary>
-    public static VersioningRule DependencyChanged { get; } = new("MI02", ChangeLevel.Minor, "A dependency is added or removed; a dependency whose types are not in the public API is raised to a new major version.");
+    public static VersioningRule DependencyChanged { get; } = new("MI02", ChangeLevel.Minor, "A dependency is added, removed or lowered, its range of versions changes otherwise, or it starts or stops being compiled against; a dependency whose types are not in the public API is raised to a new major version.");
 
     /// <summary>
     /// Gets the rule for a type that is added.
@@ -467,6 +468,32 @@ public static class VersioningRules
     {
         var rule = GetRuleOf(difference);
         return difference.IsExperimental && rule.Level == ChangeLevel.Major ? ExperimentalApiChanged : rule;
+    }
+
+    /// <summary>
+    /// Gets the rule that a difference of a package falls under: of its frameworks, its assemblies, its dependencies, its other files or its metadata.
+    /// An assembly that was added counts as the types it adds.
+    /// </summary>
+    /// <param name="difference">The difference.</param>
+    /// <returns>The rule.</returns>
+    public static VersioningRule GetRule(PackageDifference difference)
+    {
+        return difference switch
+        {
+            PackageDifference.FrameworkDropped => TargetFrameworkDropped,
+            PackageDifference.FrameworkAdded => TargetFrameworkAdded,
+            PackageDifference.AssemblyRemoved => AssemblyRemoved,
+            PackageDifference.AssemblyAdded => TypeAdded,
+            PackageDifference.DependencyAdded { Dependency.Kind: PackageDependencyKind.BuildOnly } => DependencyRaisedWithinMajor,
+            PackageDifference.DependencyAdded => DependencyChanged,
+            PackageDifference.DependencyRemoved { Dependency.Kind: PackageDependencyKind.BuildOnly } => DependencyRaisedWithinMajor,
+            PackageDifference.DependencyRemoved => DependencyChanged,
+            PackageDifference.DependencyChanged { Change: DependencyChange.RaisedToNewMajor, IsInPublicApi: true } => ApiDependencyRaisedToNewMajor,
+            PackageDifference.DependencyChanged { Change: DependencyChange.RaisedWithinMajor or DependencyChange.BuildOnlyChanged } => DependencyRaisedWithinMajor,
+            PackageDifference.DependencyChanged => DependencyChanged,
+            PackageDifference.PackedFileChanged => PackedFilesChanged,
+            PackageDifference.MetadataChanged => PackedFilesChanged,
+        };
     }
 
     private static VersioningRule GetRuleOf(ApiDifference difference)

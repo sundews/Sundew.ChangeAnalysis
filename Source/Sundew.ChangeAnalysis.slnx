@@ -22,6 +22,7 @@
     <Project Path="Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin/Sundew.ChangeAnalysis.Impact.Tool.Development.SamplePlugin.csproj" />
     <Project Path="Sundew.ChangeAnalysis.Impact.TUnit.Development.IntegrationTests/Sundew.ChangeAnalysis.Impact.TUnit.Development.IntegrationTests.csproj" />
     <Project Path="Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests/Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests.csproj" />
+    <Project Path="Sundew.ChangeAnalysis.Versioning.Tool.Development.IntegrationTests/Sundew.ChangeAnalysis.Versioning.Tool.Development.IntegrationTests.csproj" />
   </Folder>
   <Project Path="Sundew.ChangeAnalysis.Git/Sundew.ChangeAnalysis.Git.csproj" />
   <Project Path="Sundew.ChangeAnalysis.Impact.Cecil/Sundew.ChangeAnalysis.Impact.Cecil.csproj" />
@@ -29,6 +30,7 @@
   <Project Path="Sundew.ChangeAnalysis.Impact.TUnit/Sundew.ChangeAnalysis.Impact.TUnit.csproj" />
   <Project Path="Sundew.ChangeAnalysis.Impact/Sundew.ChangeAnalysis.Impact.csproj" />
   <Project Path="Sundew.ChangeAnalysis.ToolHost/Sundew.ChangeAnalysis.ToolHost.csproj" />
+  <Project Path="Sundew.ChangeAnalysis.Versioning.Tool/Sundew.ChangeAnalysis.Versioning.Tool.csproj" />
   <Project Path="Sundew.ChangeAnalysis.Versioning/Sundew.ChangeAnalysis.Versioning.csproj" />
   <Project Path="Sundew.ChangeAnalysis/Sundew.ChangeAnalysis.csproj" />
 </Solution>

@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Sundew.ChangeAnalysis.Impact.Tool" />
+    <InternalsVisibleTo Include="Sundew.ChangeAnalysis.Versioning.Tool" />
   </ItemGroup>
 
 </Project>

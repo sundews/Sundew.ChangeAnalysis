@@ -5,16 +5,15 @@
 // </copyright>
 // --------------------------------------------------------------------------------------------------------------------
 
-namespace Sundew.ChangeAnalysis.Impact.Tool;
+namespace Sundew.ChangeAnalysis.ToolHost;
 
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
+using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
-using Sundew.ChangeAnalysis.Impact.Cecil;
-using Sundew.ChangeAnalysis.Plugins;
 
 /// <summary>
 /// Reads the plugins that an assembly declares from its metadata, without loading it, so that no code of an assembly runs before its plugin is chosen.
@@ -22,15 +21,14 @@ using Sundew.ChangeAnalysis.Plugins;
 internal static class PluginMetadataReader
 {
     private const string SystemType = "System.Type";
-    private static readonly string ChangeSourceAttributeName = typeof(ChangeSourcePluginAttribute).FullName!;
-    private static readonly string EntryPointAttributeName = typeof(EntryPointPluginAttribute).FullName!;
 
     /// <summary>
-    /// Reads the plugins that the specified file declares.
+    /// Reads the plugins of the specified kinds that the specified file declares.
     /// </summary>
     /// <param name="path">The path of the file.</param>
+    /// <param name="kinds">The kinds of plugin that are read.</param>
     /// <returns>The plugins, none when the file is not a .NET assembly or declares none.</returns>
-    public static ImmutableArray<PluginDeclaration> Read(string path)
+    public static ImmutableArray<PluginDeclaration> Read(string path, IReadOnlyList<PluginKind> kinds)
     {
         try
         {
@@ -53,7 +51,7 @@ internal static class PluginMetadataReader
             {
                 var attribute = reader.GetCustomAttribute(handle);
                 var attributeName = GetTypeName(reader, attribute.Constructor);
-                var kind = attributeName == ChangeSourceAttributeName ? PluginKind.ChangeSource : attributeName == EntryPointAttributeName ? PluginKind.EntryPoint : (PluginKind?)null;
+                var kind = kinds.FirstOrDefault(x => x.AttributeName == attributeName);
                 if (kind == null)
                 {
                     continue;
@@ -65,8 +63,8 @@ internal static class PluginMetadataReader
                     continue;
                 }
 
-                var frameworkAssemblyName = kind == PluginKind.EntryPoint && arguments.Length > 2 ? arguments[2].Value as string : null;
-                declarations.Add(new PluginDeclaration(kind.Value, name, serializedTypeName.Split(',')[0].Trim(), GetAssemblyName(serializedTypeName) ?? assemblyName, assemblyName, frameworkAssemblyName));
+                var frameworkAssemblyName = arguments.Length > 2 ? arguments[2].Value as string : null;
+                declarations.Add(new PluginDeclaration(kind, name, serializedTypeName.Split(',')[0].Trim(), GetAssemblyName(serializedTypeName) ?? assemblyName, assemblyName, frameworkAssemblyName));
             }
 
             return declarations.ToImmutable();

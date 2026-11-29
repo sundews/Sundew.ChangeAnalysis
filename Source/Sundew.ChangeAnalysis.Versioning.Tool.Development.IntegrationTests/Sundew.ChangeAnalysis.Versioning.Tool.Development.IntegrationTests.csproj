@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The tool is built first: the tests run it on sample packages. -->
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning.Tool\Sundew.ChangeAnalysis.Versioning.Tool.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" Private="false" />
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
+  </ItemGroup>
+
+  <!-- The sample packages are built the same way as in the tests of the library. -->
+  <ItemGroup>
+    <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\SamplePackage.cs" Link="SamplePackage.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\TemporaryDirectory.cs" Link="TemporaryDirectory.cs" />
+  </ItemGroup>
+
+  <!--
+    Where the tests find the tool.
+    The path is written with the separator that every platform takes, because it is text to the build and a path to the tests.
+  -->
+  <ItemGroup>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>ToolPath</_Parameter1>
+      <_Parameter2>$(MSBuildThisFileDirectory)../Sundew.ChangeAnalysis.Versioning.Tool/bin/$(Configuration)/net10.0/Sundew.ChangeAnalysis.Versioning.Tool.dll</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Update="coverlet.collector">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+</Project>
