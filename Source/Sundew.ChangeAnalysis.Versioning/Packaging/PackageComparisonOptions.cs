@@ -35,4 +35,11 @@ public sealed record PackageComparisonOptions
     /// Gets where the dependencies of the package are looked for, in this order.
     /// </summary>
     public IReadOnlyList<IPackageSource> DependencySources { get; init; } = [];
+
+    /// <summary>
+    /// Gets a value indicating whether a dependency whose types are in the public API and that is raised to a new major version has its two versions compared,
+    /// so that it is a major change (MA04) only when its own public API has major changes. Its versions are looked for in the sources of the dependencies.
+    /// A major version of a dependency can follow something other than its API, such as the version of .NET for Microsoft.Bcl.AsyncInterfaces.
+    /// </summary>
+    public bool ComparesDependencyApis { get; init; } = true;
 }

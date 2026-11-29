@@ -121,7 +121,9 @@ public class ToolFixture
     public async Task Run_When_FoldersHavePackagesThatDependOnEachOther_Then_EachShouldBeComparedWithItsBaseline()
     {
         using var directory = new TemporaryDirectory();
-        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", Amount);
+
+        // Money 2.0.0 removes a member, so raising it is a major change of Shop, whose API has its types.
+        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", "namespace Money; public class Amount { public int Cents => 0; }");
         var money2 = new SamplePackage("Money", "2.0.0").WithAssembly("net10.0", Amount);
         var baseline = directory.Create("baseline");
         var packages = directory.Create("packages");
@@ -136,9 +138,9 @@ public class ToolFixture
 
         result.ExitCode.Should().Be(0);
         result.Output.Should().Be("major" + Environment.NewLine);
-        result.Error.Should().Contain("Money 2.0.0 against 1.0.0: no change that the comparison sees; the version declares a major change.")
+        result.Error.Should().Contain("Money 2.0.0 against 1.0.0: major changes; the version declares a major change.")
             .And.Contain("Shop 2.0.0 against 1.0.0: major changes; the version declares a major change.")
-            .And.Contain("  MA04 major: The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version, and its types are in the public API. (net10.0)")
+            .And.Contain("  MA04 major: The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version whose public API has major changes, and its types are in the public API. (net10.0)")
             .And.Contain("Extras 1.0.0 has no package in the baseline, so it has no level: it is a first release.")
             .And.Contain("Legacy 1.0.0 of the baseline is not among the packages, so it is not compared.")
             .And.Contain("from 2 packages compared with the baseline.");

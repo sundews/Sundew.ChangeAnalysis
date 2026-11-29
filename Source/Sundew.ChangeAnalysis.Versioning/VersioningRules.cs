@@ -38,7 +38,7 @@ public static class VersioningRules
     /// <summary>
     /// Gets the rule for a dependency of the public API that is raised to a new major version.
     /// </summary>
-    public static VersioningRule ApiDependencyRaisedToNewMajor { get; } = new("MA04", ChangeLevel.Major, "A dependency whose types appear in the public API is raised to a new major version.", Breaks.Source);
+    public static VersioningRule ApiDependencyRaisedToNewMajor { get; } = new("MA04", ChangeLevel.Major, "A dependency whose types appear in the public API is raised to a new major version whose own public API has major changes, or whose two versions are not found to compare.", Breaks.Source);
 
     /// <summary>
     /// Gets the rule for a type that is removed.
@@ -278,7 +278,7 @@ public static class VersioningRules
     /// <summary>
     /// Gets the rule for a dependency that is added, removed or raised to a new major version without being part of the public API.
     /// </summary>
-    public static VersioningRule DependencyChanged { get; } = new("MI02", ChangeLevel.Minor, "A dependency is added, removed or lowered, its range of versions changes otherwise, or it starts or stops being compiled against; a dependency whose types are not in the public API is raised to a new major version.");
+    public static VersioningRule DependencyChanged { get; } = new("MI02", ChangeLevel.Minor, "A dependency is added, removed or lowered, its range of versions changes otherwise, or it starts or stops being compiled against; a dependency is raised to a new major version whose types are not in the public API, or whose own public API has no major change.");
 
     /// <summary>
     /// Gets the rule for a type that is added.
@@ -488,7 +488,7 @@ public static class VersioningRules
             PackageDifference.DependencyAdded => DependencyChanged,
             PackageDifference.DependencyRemoved { Dependency.Kind: PackageDependencyKind.BuildOnly } => DependencyRaisedWithinMajor,
             PackageDifference.DependencyRemoved => DependencyChanged,
-            PackageDifference.DependencyChanged { Change: DependencyChange.RaisedToNewMajor, IsInPublicApi: true } => ApiDependencyRaisedToNewMajor,
+            PackageDifference.DependencyChanged { Change: DependencyChange.RaisedToNewMajor, IsInPublicApi: true, DependencyApiLevel: null or ChangeLevel.Major } => ApiDependencyRaisedToNewMajor,
             PackageDifference.DependencyChanged { Change: DependencyChange.RaisedWithinMajor or DependencyChange.BuildOnlyChanged } => DependencyRaisedWithinMajor,
             PackageDifference.DependencyChanged => DependencyChanged,
             PackageDifference.PackedFileChanged => PackedFilesChanged,

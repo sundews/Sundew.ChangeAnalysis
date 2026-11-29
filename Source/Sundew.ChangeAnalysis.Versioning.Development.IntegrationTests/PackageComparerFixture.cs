@@ -19,6 +19,7 @@ public class PackageComparerFixture
     private const string Order = "namespace Shop; public class Order { public void Send() { } public void Cancel() { } }";
     private const string OrderWithoutCancel = "namespace Shop; public class Order { public void Send() { } }";
     private const string Amount = "namespace Money; public class Amount { }";
+    private const string AmountWithCents = "namespace Money; public class Amount { public int Cents => 0; }";
     private const string OrderWithTotal = "namespace Shop; public class Order { public Money.Amount Total() => new Money.Amount(); }";
     private const string OrderWithPrivateTotal = "namespace Shop; public class Order { private Money.Amount Total() => new Money.Amount(); }";
     private static readonly string[] Frameworks = ["net10.0", "netstandard2.0"];
@@ -167,12 +168,13 @@ public class PackageComparerFixture
     }
 
     [Test]
-    [Arguments(true)]
-    [Arguments(false)]
-    public void Compare_When_DependencyWhoseTypesAreInTheApiIsRaisedToANewMajorVersion_Then_ItShouldBeMajor(bool isDependencyFound)
+    [Arguments(false, false, "MA04", "The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version, and its types are in the public API.", "are not both found")]
+    [Arguments(true, true, "MA04", "The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version whose public API has major changes, and its types are in the public API.", null)]
+    [Arguments(true, false, "MI02", "The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version whose public API has no change that the comparison sees, and its types are in the public API.", "a consumer that also uses Money gets that version")]
+    public void Compare_When_DependencyWhoseTypesAreInTheApiIsRaisedToANewMajorVersion_Then_ItShouldBeMajorOnlyWhenItsOwnApiHasMajorChanges(bool isDependencyFound, bool isDependencyApiBroken, string expectedRule, string expectedMessage, string? expectedNote)
     {
-        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", Amount);
-        var money2 = new SamplePackage("Money", "2.0.0").WithAssembly("net10.0", Amount);
+        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", AmountWithCents);
+        var money2 = new SamplePackage("Money", "2.0.0").WithAssembly("net10.0", isDependencyApiBroken ? Amount : AmountWithCents);
         var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money1.GetAssembly("net10.0")]).WithDependency("net10.0", "Money", "1.0.0");
         var after = new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money2.GetAssembly("net10.0")]).WithDependency("net10.0", "Money", "2.0.0");
         using var directory = new TemporaryDirectory();
@@ -182,9 +184,17 @@ public class PackageComparerFixture
 
         var result = TestPackages.Compare(before, after, options);
 
-        // A dependency that is not found is taken to have one assembly of its name.
-        TestPackages.Format(result).Should().Equal("MA04 Money net10.0");
-        result.Findings[0].Message.Should().Be("The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version, and its types are in the public API.");
+        // A dependency that is not found is taken to have one assembly of its name, and its versions cannot be compared.
+        TestPackages.Format(result).Should().Equal($"{expectedRule} Money net10.0");
+        result.Findings[0].Message.Should().Be(expectedMessage);
+        if (expectedNote == null)
+        {
+            result.Notes.Should().BeEmpty();
+        }
+        else
+        {
+            result.Notes.Should().ContainSingle().Which.Should().Contain(expectedNote);
+        }
     }
 
     [Test]
@@ -198,12 +208,13 @@ public class PackageComparerFixture
         var result = TestPackages.Compare(before, after);
 
         TestPackages.Format(result).Should().Equal("MI02 Money net10.0");
+        result.Notes.Should().Equal("The dependency on Money was raised to a new major version, 2.0.0, which is a minor change of this package: a consumer that also uses Money gets that version, and code of it that was written for 1.0.0 may break.");
     }
 
     [Test]
     public void Compare_When_DependencyHasAnAssemblyOfAnotherName_Then_ItsAssembliesShouldTellWhetherItsTypesAreInTheApi()
     {
-        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", Amount, "Money.Core");
+        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", AmountWithCents, "Money.Core");
         var money2 = new SamplePackage("Money", "2.0.0").WithAssembly("net10.0", Amount, "Money.Core");
         var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money1.GetAssembly("net10.0", "Money.Core")]).WithDependency("net10.0", "Money", "1.0.0");
         var after = new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money2.GetAssembly("net10.0", "Money.Core")]).WithDependency("net10.0", "Money", "2.0.0");

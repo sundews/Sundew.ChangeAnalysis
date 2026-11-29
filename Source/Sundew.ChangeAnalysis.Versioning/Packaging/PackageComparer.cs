@@ -71,7 +71,7 @@ public static class PackageComparer
         var dependencyFrameworks = supported.Count > 0 || baseFrameworks.Count > 0
             ? supported.Select(x => x.Consumer).ToList()
             : basePackage.DependencyGroups.Select(x => x.Framework).Union(package.DependencyGroups.Select(x => x.Framework)).OrderBy(x => x.GetShortFolderName(), StringComparer.Ordinal).ToList();
-        CompareDependencies(basePackage, package, dependencyFrameworks, supported, baseLoader, loader, findings);
+        CompareDependencies(basePackage, package, dependencyFrameworks, supported, baseLoader, loader, findings, options, notes, cancellationToken);
         CompareFiles(basePackage, package, findings);
         return new PackageComparison(basePackage, package, findings.ToValueArray(), notes.Distinct(StringComparer.Ordinal).ToValueArray());
     }
@@ -124,9 +124,13 @@ public static class PackageComparer
         List<(NuGetFramework Consumer, NuGetFramework Base, NuGetFramework Current)> supported,
         PackageAssemblyLoader baseLoader,
         PackageAssemblyLoader loader,
-        FindingList findings)
+        FindingList findings,
+        PackageComparisonOptions options,
+        List<string> notes,
+        CancellationToken cancellationToken)
     {
         var apiAssemblyNames = new Dictionary<IAssemblySymbol, ISet<string>>(SymbolEqualityComparer.Default);
+        var apiLevels = new Dictionary<(string Id, string? BaseVersions, string? Versions), ChangeLevel?>();
         foreach (var consumer in frameworks)
         {
             var baseDependencies = PackageAssemblyLoader.GetDependencies(basePackage, consumer).ToDictionary(GetKey, StringComparer.OrdinalIgnoreCase);
@@ -147,10 +151,53 @@ public static class PackageComparer
                 if (GetChange(baseDependency, dependency) is { } change)
                 {
                     var isInPublicApi = change == DependencyChange.RaisedToNewMajor && IsInPublicApi(dependency.Id, consumer, supported, baseLoader, loader, apiAssemblyNames);
-                    findings.Add(new PackageDifference.DependencyChanged(baseDependency, dependency, change, isInPublicApi), null, consumer);
+                    var apiLevel = isInPublicApi && options.ComparesDependencyApis ? GetDependencyApiLevel(baseDependency, dependency, options, apiLevels, notes, cancellationToken) : null;
+                    var difference = new PackageDifference.DependencyChanged(baseDependency, dependency, change, isInPublicApi, apiLevel);
+                    findings.Add(difference, null, consumer);
+                    if (change == DependencyChange.RaisedToNewMajor && VersioningRules.GetRule(difference) != VersioningRules.ApiDependencyRaisedToNewMajor)
+                    {
+                        // A consumer that uses the dependency as well gets the new major version with this one, and what it was written for may not work with it.
+                        notes.Add($"The dependency on {dependency.Id} was raised to a new major version, {dependency.Versions}, which is a minor change of this package: a consumer that also uses {dependency.Id} gets that version, and code of it that was written for {baseDependency.Versions} may break.");
+                    }
                 }
             }
         }
+    }
+
+    private static ChangeLevel? GetDependencyApiLevel(
+        PackageDependency baseDependency,
+        PackageDependency dependency,
+        PackageComparisonOptions options,
+        Dictionary<(string Id, string? BaseVersions, string? Versions), ChangeLevel?> apiLevels,
+        List<string> notes,
+        CancellationToken cancellationToken)
+    {
+        // The versions of the dependency that a restore picks, the lowest that the ranges allow, are compared by their API alone: assemblies, frameworks and the API of the assemblies.
+        var key = (dependency.Id.ToLowerInvariant(), baseDependency.VersionRange?.ToNormalizedString(), dependency.VersionRange?.ToNormalizedString());
+        if (apiLevels.TryGetValue(key, out var known))
+        {
+            return known;
+        }
+
+        ChangeLevel? level = null;
+        var basePackage = baseDependency.VersionRange == null ? null : options.BaseDependencySources.Select(x => x.Find(baseDependency.Id, baseDependency.VersionRange)).FirstOrDefault(x => x != null);
+        var package = dependency.VersionRange == null ? null : options.DependencySources.Select(x => x.Find(dependency.Id, dependency.VersionRange)).FirstOrDefault(x => x != null);
+        if (basePackage == null || package == null)
+        {
+            notes.Add($"The versions {baseDependency.Versions} and {dependency.Versions} of the dependency on {dependency.Id} are not both found, so whether its public API has major changes is not known, and raising it is taken to be a major change.");
+        }
+        else
+        {
+            var comparison = Compare(basePackage, package, options with { ComparesDependencyApis = false }, cancellationToken);
+            level = comparison.Findings
+                .Where(x => x.Assembly != null || x.Rule == VersioningRules.TargetFrameworkDropped)
+                .Select(x => x.Level)
+                .DefaultIfEmpty(ChangeLevel.None)
+                .Max();
+        }
+
+        apiLevels.Add(key, level);
+        return level;
     }
 
     private static string GetKey(PackageDependency dependency)

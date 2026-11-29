@@ -412,8 +412,10 @@ So a framework that is replaced by a compatible one, such as `net8.0` by `netsta
 * **Assemblies** are paired by their file names. One that is removed is a major change (MA02), one that is added counts as the types it adds (MI03).
 * **The public API** of each pair of assemblies is compared as [the level of a change](#the-level-of-a-change) describes. A finding for several frameworks is one finding that names them.
 * **Dependencies**, those of the group of the nearest framework, including the shared frameworks of `frameworkReferences`.
-  A dependency whose types are in the public API and that is raised to a new major version is a major change (MA04), because code that uses those types compiles against the new major version.
+  A dependency whose types are in the public API and that is raised to a new major version has its two versions compared as well: it is a major change (MA04) when the public API of the dependency has major changes, or when either version is not found,
+  because code that uses those types compiles against the new major version. A major version that follows something else than the API, such as the version of .NET for Microsoft.Bcl.AsyncInterfaces, is then no major change.
   Other dependencies that are added, removed, lowered or raised to a new major version are minor changes (MI02), and one that is raised within its major version is a patch change (PA08), as is any change of a dependency that only the build uses.
+  A dependency that is raised to a new major version and is not a major change gives a warning: a consumer that uses it as well gets that version.
 * **Other files and the metadata**, such as the README, the documentation files and the description, are compared by their content: a difference is a patch change (PA07). The commit of the repository is not compared, because it differs in every build.
 
 The assemblies of the dependencies tell their types apart. They are looked for among the packages on the same side, so that the packages of a repository find each other, in the global packages folder, `NUGET_PACKAGES` or `~/.nuget/packages`,
