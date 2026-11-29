@@ -175,9 +175,9 @@ public class ToolFixture
 
     [Test]
     [Arguments("", "The option '--packages' is required.")]
-    [Arguments("--packages|a", "The option '--baseline' is required.")]
+    [Arguments("--since|tag:v.*", "The option '--packages' is required.")]
     [Arguments("--packages", "The option '--packages' has no value.")]
-    [Arguments("--since|v.1.0.0", "The option '--since' is not known.")]
+    [Arguments("--packages|a|--source|b", "The option '--source' is not known.")]
     [Arguments("--packages|a|--baseline|b|--below-one|loose", "The value 'loose' of '--below-one' is neither shifted nor strict.")]
     [Arguments("--packages|a|--baseline|b|--below-one|1", "The value '1' of '--below-one' is neither shifted nor strict.")]
     public async Task Run_When_CommandLineIsWrong_Then_ExitCodeShouldBeOneWithTheUsage(string arguments, string expectedError)
@@ -188,7 +188,7 @@ public class ToolFixture
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().BeEmpty();
-        result.Error.Should().StartWith($"Sundew.ChangeAnalysis.Versioning : error SVA1001: {expectedError}").And.Contain("Usage: sva --packages <path> --baseline <path> [options]");
+        result.Error.Should().StartWith($"Sundew.ChangeAnalysis.Versioning : error SVA1001: {expectedError}").And.Contain("Usage: sva --packages <path> [options]");
     }
 
     [Test]

@@ -22,6 +22,7 @@ using NuGet.Frameworks;
 using NuGet.Versioning;
 using Sundew.Base;
 using Sundew.Base.Collections.Immutable;
+using Sundew.ChangeAnalysis.BuildOutput;
 
 /// <summary>
 /// Reads packages from .nupkg files, from folders of .nupkg files and from the folders of extracted packages, such as those of the global packages folder.
@@ -30,6 +31,8 @@ public static class PackageReader
 {
     private const string PackageExtension = ".nupkg";
     private const string LegacySymbolsPackageExtension = ".symbols.nupkg";
+    private const string SymbolsPackageExtension = ".snupkg";
+    private const string SymbolsExtension = ".pdb";
     private const string ManifestExtension = ".nuspec";
     private const string ReferenceFolder = "ref/";
     private const string LibraryFolder = "lib/";
@@ -103,10 +106,12 @@ public static class PackageReader
         {
             if (File.Exists(fullPath))
             {
-                return Create(fullPath, ReadArchive(fullPath));
+                // The build packs the debug information of a package into a symbol package of the same name beside it.
+                var symbolsPath = Path.ChangeExtension(fullPath, SymbolsPackageExtension);
+                return Create(fullPath, ReadArchive(fullPath), File.Exists(symbolsPath) ? ReadArchive(symbolsPath) : []);
             }
 
-            return Directory.Exists(fullPath) ? Create(fullPath, ReadFolder(fullPath)) : R.Error(PackageError._NotFound(path));
+            return Directory.Exists(fullPath) ? Create(fullPath, ReadFolder(fullPath), []) : R.Error(PackageError._NotFound(path));
         }
         catch (Exception exception) when (exception is InvalidDataException or IOException or XmlException or UnauthorizedAccessException or BadImageFormatException)
         {
@@ -160,7 +165,7 @@ public static class PackageReader
         return entryPath == "[Content_Types].xml" || entryPath == ".signature.p7s" || entryPath.StartsWith("_rels/", StringComparison.Ordinal) || entryPath.StartsWith("package/", StringComparison.Ordinal);
     }
 
-    private static R<Package, PackageError> Create(string path, List<(string Path, byte[] Content)> entries)
+    private static R<Package, PackageError> Create(string path, List<(string Path, byte[] Content)> entries, List<(string Path, byte[] Content)> symbolEntries)
     {
         var manifests = entries.Where(x => !x.Path.Contains('/', StringComparison.Ordinal) && x.Path.EndsWith(ManifestExtension, StringComparison.OrdinalIgnoreCase)).ToArray();
         if (manifests.Length != 1)
@@ -232,7 +237,31 @@ public static class PackageReader
             ReadMetadata(metadata),
             files.OrderBy(x => x.Path, StringComparer.Ordinal).ToValueArray(),
             otherContracts,
-            path));
+            path) { DebugInformation = ReadDebugInformation(entries, symbolEntries) });
+    }
+
+    private static ValueArray<PackageDebugInformation> ReadDebugInformation(List<(string Path, byte[] Content)> entries, List<(string Path, byte[] Content)> symbolEntries)
+    {
+        // The assemblies that a package runs with are those of lib, which the reference assemblies of ref, if there are any, were compiled with.
+        var symbols = entries.Concat(symbolEntries).Where(x => x.Path.EndsWith(SymbolsExtension, StringComparison.OrdinalIgnoreCase)).GroupBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.First().Content, StringComparer.OrdinalIgnoreCase);
+        var debugInformation = new List<PackageDebugInformation>();
+        foreach (var (entryPath, content) in entries.OrderBy(x => x.Path, StringComparer.Ordinal))
+        {
+            if (GetFramework(entryPath, LibraryFolder) is not { } framework || !entryPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || !IsAssembly(content))
+            {
+                continue;
+            }
+
+            var information = symbols.TryGetValue(Path.ChangeExtension(entryPath, SymbolsExtension), out var symbolsContent)
+                ? DebugInformation.Read(new MemoryStream(symbolsContent))
+                : DebugInformation.ReadEmbedded(ImmutableArray.Create(content));
+            if (!information.Documents.IsEmpty)
+            {
+                debugInformation.Add(new PackageDebugInformation(entryPath, framework, information));
+            }
+        }
+
+        return debugInformation.ToValueArray();
     }
 
     private static NuGetFramework? GetFramework(string entryPath, string folder)

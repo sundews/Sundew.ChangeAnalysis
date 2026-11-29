@@ -29,7 +29,8 @@ internal static class ResultWriter
     /// <param name="results">The packages that were compared with their baseline.</param>
     /// <param name="withoutBaseline">The packages that have no package in the baseline.</param>
     /// <param name="notFound">The packages of the baseline that are not among the packages.</param>
-    public static void Write(Stream stream, ToolArguments arguments, IReadOnlyList<PackageResult> results, IReadOnlyList<Package> withoutBaseline, IReadOnlyList<Package> notFound)
+    /// <param name="sourceContext">What the changes of the sources gave, or <c>null</c> when they were not compared.</param>
+    public static void Write(Stream stream, ToolArguments arguments, IReadOnlyList<PackageResult> results, IReadOnlyList<Package> withoutBaseline, IReadOnlyList<Package> notFound, SourceContext? sourceContext)
     {
         using var writer = new Utf8JsonWriter(stream, WriterOptions);
         writer.WriteStartObject();
@@ -44,6 +45,14 @@ internal static class ResultWriter
 
         writer.WriteBoolean("check", arguments.Check);
         writer.WriteString("versionsBelowOne", Format(arguments.VersionsBelowOne));
+        if (sourceContext != null)
+        {
+            writer.WriteStartObject("base");
+            writer.WriteString("name", sourceContext.Base?.Name);
+            writer.WriteString("commit", sourceContext.Base?.Id);
+            writer.WriteEndObject();
+        }
+
         writer.WriteStartArray("packages");
         foreach (var result in results)
         {
@@ -53,6 +62,13 @@ internal static class ResultWriter
         writer.WriteEndArray();
         WritePackages(writer, "packagesWithoutBaseline", withoutBaseline);
         WritePackages(writer, "baselinePackagesNotFound", notFound);
+        if (sourceContext != null)
+        {
+            WriteStrings(writer, "unshippedFiles", sourceContext.Comparison.UnshippedFiles);
+            WriteStrings(writer, "unanalyzedFiles", sourceContext.Comparison.UnanalyzedFiles);
+            WriteStrings(writer, "notes", sourceContext.Comparison.Notes);
+        }
+
         writer.WriteEndObject();
     }
 
@@ -96,6 +112,15 @@ internal static class ResultWriter
             }
 
             writer.WriteEndArray();
+            if (finding.Location != null)
+            {
+                writer.WriteStartObject("location");
+                writer.WriteString("path", finding.Location.Path);
+                writer.WriteNumber("line", finding.Location.Line);
+                writer.WriteBoolean("isBeforeChange", finding.Location.IsBeforeChange);
+                writer.WriteEndObject();
+            }
+
             writer.WriteEndObject();
         }
 
@@ -119,6 +144,17 @@ internal static class ResultWriter
             writer.WriteString("id", package.Id);
             writer.WriteString("version", package.Version.ToNormalizedString());
             writer.WriteEndObject();
+        }
+
+        writer.WriteEndArray();
+    }
+
+    private static void WriteStrings(Utf8JsonWriter writer, string name, IEnumerable<string> values)
+    {
+        writer.WriteStartArray(name);
+        foreach (var value in values)
+        {
+            writer.WriteStringValue(value);
         }
 
         writer.WriteEndArray();

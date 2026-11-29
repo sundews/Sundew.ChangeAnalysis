@@ -16,6 +16,7 @@ using System.Linq;
 using System.Reflection.Metadata;
 using System.Reflection.PortableExecutable;
 using System.Text;
+using Microsoft.CodeAnalysis.CSharp;
 
 /// <summary>
 /// What the debug information of an assembly tells about how it was compiled: the source files it was compiled from,
@@ -26,7 +27,7 @@ using System.Text;
 /// The compiler embeds what a source generator added, which has no file of its own.</param>
 /// <param name="LanguageVersion">The C# language version, if the debug information has it.</param>
 /// <param name="PreprocessorSymbols">The preprocessor symbols.</param>
-internal sealed record DebugInformation(ImmutableArray<string> Documents, ImmutableDictionary<string, string> EmbeddedDocuments, string? LanguageVersion, ImmutableArray<string> PreprocessorSymbols)
+public sealed record DebugInformation(ImmutableArray<string> Documents, ImmutableDictionary<string, string> EmbeddedDocuments, string? LanguageVersion, ImmutableArray<string> PreprocessorSymbols)
 {
     private const string SymbolsFileExtension = ".pdb";
     private const string LanguageVersionOption = "language-version";
@@ -53,6 +54,32 @@ internal sealed record DebugInformation(ImmutableArray<string> Documents, Immuta
     {
         using var symbols = Symbols.TryOpen(assemblyFilePath);
         return symbols == null ? None : Read(symbols.Reader);
+    }
+
+    /// <summary>
+    /// Reads the debug information that is embedded in the specified assembly, as a build with <c>DebugType</c> <c>embedded</c> puts it there.
+    /// </summary>
+    /// <param name="assemblyImage">The content of the assembly.</param>
+    /// <returns>The debug information, which is <see cref="None"/> when the assembly has none embedded.</returns>
+    public static DebugInformation ReadEmbedded(ImmutableArray<byte> assemblyImage)
+    {
+        try
+        {
+            using var peReader = new PEReader(assemblyImage);
+            var embeddedEntry = peReader.ReadDebugDirectory().FirstOrDefault(x => x.Type == DebugDirectoryEntryType.EmbeddedPortablePdb);
+            if (embeddedEntry.DataSize == 0)
+            {
+                return None;
+            }
+
+            using var provider = peReader.ReadEmbeddedPortablePdbDebugDirectoryData(embeddedEntry);
+            return Read(provider.GetMetadataReader());
+        }
+        catch (Exception exception) when (exception is BadImageFormatException or InvalidOperationException)
+        {
+            // A file that is no assembly tells nothing that is of use here.
+            return None;
+        }
     }
 
     /// <summary>
@@ -112,15 +139,34 @@ internal sealed record DebugInformation(ImmutableArray<string> Documents, Immuta
     /// <summary>
     /// Gets the debug information with the paths that the specified source roots give its source files.
     /// </summary>
-    /// <param name="sourceRoots">The source roots, the one with the longest mapped path first.</param>
+    /// <param name="sourceRoots">The source roots. A path is given the directory of the root with the longest mapped path that it starts with.</param>
     /// <returns>The debug information. The embedded source files are by the paths they get, and say what path they have in the debug information.</returns>
-    public DebugInformation Map(IReadOnlyList<SourceRoot> sourceRoots)
+    public DebugInformation Map(IEnumerable<SourceRoot> sourceRoots)
     {
+        var orderedSourceRoots = SourceRoot.Order(sourceRoots);
+        if (orderedSourceRoots.Count == 0)
+        {
+            return this;
+        }
+
         return this with
         {
-            Documents = this.Documents.Select(x => SourceRoot.Map(x, sourceRoots)).ToImmutableArray(),
-            EmbeddedDocuments = this.EmbeddedDocuments.GroupBy(x => SourceRoot.Map(x.Key, sourceRoots), StringComparer.Ordinal).ToImmutableDictionary(x => x.Key, x => x.First().Value, StringComparer.Ordinal),
+            Documents = this.Documents.Select(x => SourceRoot.Map(x, orderedSourceRoots)).ToImmutableArray(),
+            EmbeddedDocuments = this.EmbeddedDocuments.GroupBy(x => SourceRoot.Map(x.Key, orderedSourceRoots), StringComparer.Ordinal).ToImmutableDictionary(x => x.Key, x => x.First().Value, StringComparer.Ordinal),
         };
+    }
+
+    /// <summary>
+    /// Gets the options that the source files were parsed with: the language version and the preprocessor symbols, which decide what code the directives of a file disable.
+    /// </summary>
+    /// <returns>The options. The language version is the newest one the compiler knows when the debug information does not have it.</returns>
+    public CSharpParseOptions GetParseOptions()
+    {
+        // The compiler takes a missing version for the default one, and the newest one parses what any of them do.
+        var languageVersion = !string.IsNullOrWhiteSpace(this.LanguageVersion) && LanguageVersionFacts.TryParse(this.LanguageVersion, out var parsedLanguageVersion)
+            ? parsedLanguageVersion
+            : Microsoft.CodeAnalysis.CSharp.LanguageVersion.Preview;
+        return CSharpParseOptions.Default.WithLanguageVersion(languageVersion).WithPreprocessorSymbols(this.PreprocessorSymbols);
     }
 
     private static DebugInformation Read(MetadataReader reader)

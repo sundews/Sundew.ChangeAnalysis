@@ -34,6 +34,13 @@ public sealed record Package(
     string Source)
 {
     /// <summary>
+    /// Gets the debug information of the assemblies in the <c>lib</c> folder, the ones the package runs with, ordered by their paths:
+    /// from the <c>.pdb</c> files of the package, from the symbol package (<c>.snupkg</c>) beside a <c>.nupkg</c> file, or from the assemblies themselves when it is embedded in them.
+    /// An assembly without debug information is not among them.
+    /// </summary>
+    public ValueArray<PackageDebugInformation> DebugInformation { get; init; } = ValueArray<PackageDebugInformation>.Empty;
+
+    /// <summary>
     /// Gives the id and the version of the package.
     /// </summary>
     /// <returns>The id and the version.</returns>

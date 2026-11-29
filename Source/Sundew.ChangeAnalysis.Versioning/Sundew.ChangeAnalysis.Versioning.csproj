@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
-    <Description>Versioning for C#: compares two versions of an assembly or of a NuGet package (the public API of its assemblies as Roslyn symbols, its frameworks, dependencies and files) and tells for each difference whether it is a major, a minor or a patch change.</Description>
+    <Description>Versioning for C#: compares two versions of an assembly or of a NuGet package (the public API of its assemblies as Roslyn symbols, its frameworks, dependencies and files) and tells for each difference whether it is a major, a minor or a patch change; with the changes of the sources since the base, also what changed without changing the API.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -12,6 +12,10 @@
     <PackageReference Include="Sundew.Base.Collections.Immutable" />
     <PackageReference Include="Sundew.Base.Primitives" />
     <PackageReference Include="Sundew.DiscriminatedUnions" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis\Sundew.ChangeAnalysis.csproj" />
   </ItemGroup>
 
 </Project>

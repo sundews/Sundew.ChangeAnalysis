@@ -20,11 +20,12 @@ The tool is built on libraries whose both ends are abstractions, so the analysis
 
 Both ends are [plugins](#plugins) of `sia`: git and TUnit are part of it, and others are given with `--plugins`.
 
-The second analysis is [the level of a change](#the-level-of-a-change): `sva` compares two versions of NuGet packages and says whether the changes are major, minor or patch changes,
-from the public API of their assemblies, their frameworks, dependencies and files. With `--check` it fails when the version of a package is too low for its changes.
+The second analysis is [the level of a change](#the-level-of-a-change): `sva` says whether the changes since the last release are major, minor or patch changes.
+It compares the packages of the build with those of the release (the public API of their assemblies, their frameworks, dependencies and files),
+and the changes of the sources since the tag of the release tell what changed without changing the API. With `--check` it fails when the version of a package is too low for its changes.
 
 ```powershell
-sva --packages artifacts --baseline ~/.nuget/packages/shop/1.4.0 --check
+sva --packages artifacts --check
 ```
 
 ```
@@ -36,13 +37,13 @@ major
 | Package | Contains |
 | --- | --- |
 | `Sundew.ChangeAnalysis.Impact.Tool` | The `sia` .NET tool: lists the TUnit tests of a test project that are impacted by the changes since a git commit. |
-| `Sundew.ChangeAnalysis.Versioning.Tool` | The `sva` .NET tool: tells whether the changes between two versions of packages are major, minor or patch changes, and checks their versions against it. |
-| `Sundew.ChangeAnalysis` | The core that the analyses share: the abstraction for changes (`IChangeSource`, `ChangeSet`), the contract of a change source plugin, the declarations of a source file and how two versions of it differ (`SourceDeclaration`, `DeclarationChange`), and the source files of a build as its debug information names them. |
+| `Sundew.ChangeAnalysis.Versioning.Tool` | The `sva` .NET tool: tells whether the changes since the last release are major, minor or patch changes, from the packages of the build and the changes in git, and checks the versions of the packages against it. |
+| `Sundew.ChangeAnalysis` | The core that the analyses share: the abstraction for changes (`IChangeSource`, `ChangeSet`), the contract of a change source plugin, the declarations of a source file and how two versions of it differ (`SourceDeclaration`, `DeclarationChange`), what the debug information of an assembly tells (`DebugInformation`), and the projects of a build output (`BuildOutputReader`). |
 | `Sundew.ChangeAnalysis.Impact` | The impact analysis, the abstraction for entry points, the index of a project, which is what the analysis runs on, and what indexes a Roslyn compilation. |
 | `Sundew.ChangeAnalysis.Impact.Cecil` | `AssemblyCodeBaseLoader`: loads a code base from the assemblies that a build compiled, and the abstraction for the entry points in them. The contract of an entry point plugin. |
 | `Sundew.ChangeAnalysis.Git` | `GitChangeSource`: the delta of one or more commits, of a range of commits or of the working tree. The `git` plugin. |
 | `Sundew.ChangeAnalysis.Impact.TUnit` | TUnit tests as entry points: `TUnitAssemblyEntryPointProvider` finds them in assemblies and `TUnitEntryPointProvider` in compilations, and the filters to run them. The `tunit` plugin. |
-| `Sundew.ChangeAnalysis.Versioning` | `ApiComparer`: compares the public API of two versions of an assembly as Roslyn symbols and gives each difference its rule, and with it its level: major, minor or patch. `PackageReader` and `PackageComparer`: the same for two versions of a NuGet package, for each of its frameworks, with its dependencies and files. |
+| `Sundew.ChangeAnalysis.Versioning` | `ApiComparer`: compares the public API of two versions of an assembly as Roslyn symbols and gives each difference its rule, and with it its level: major, minor or patch. `PackageReader` and `PackageComparer`: the same for two versions of a NuGet package, for each of its frameworks, with its dependencies and files. `SourceComparer`: what the changes of the sources mean for the packages that ship them. |
 
 ## The sia tool
 
@@ -308,7 +309,7 @@ Shop.Tests: /Shop.Tests/Shop.Tests/PriceCalculatorTests/(GetPrice_Then_ResultSho
 | `new GitCommit("HEAD")` | What a single commit changed compared to its first parent. |
 | `new GitCommitRange("v1.0", "HEAD")` | What the commits after the first revision up to the second one changed altogether. |
 | `new GitCommitRange("origin/main", FromMergeBase: true)` | What the commits of a branch changed since it left the other branch. |
-| `new GitWorkingTreeSinceTag("v*")` | What changed since the latest tag that matches the pattern, such as the last release, committed or not. |
+| `new GitWorkingTreeSinceTag("v*")` | What changed since the latest tag that matches the pattern, such as the last release, committed or not. The tags of prereleases, whose version is followed by a `-`, such as `v.2.0.0-beta.1`, are passed over unless `SkipPrereleases` is `false`. What follows a `+` is build metadata, and a date such as `release-2024-05-01` is no version. |
 
 Several selections are added up, so the changes of individual commits can be analyzed together:
 
@@ -320,7 +321,8 @@ A change carries the text of the file before and after it, which is read from th
 The assemblies describe the files as they were built, though, so the changes of the working tree are the ones that fit them exactly.
 The git executable is looked for in the directories of the `PATH` only (`GitChangeSourceOptions.GitExecutable` can give its path).
 The `ChangeSet` says what its changes are relative to: its `Bases` have the commit that each selection starts from, and the name it was asked for or found by, such as the tag of the release.
-When the changes cannot be determined, the result is a `GitError`, a closed record of `GitNotFound`, `NotARepository`, `UnknownRevision`, `MissingHistory` (a shallow clone), `NoMatchingTag` and `CommandFailed`.
+When the changes cannot be determined, the result is a `GitError`, a closed record of `GitNotFound`, `NotARepository`, `UnknownRevision`, `MissingHistory` (a shallow clone), `NoMatchingTag`, `OnlyPrereleaseTags` and `CommandFailed`.
+A file that is renamed to another extension has the text it had, so a source file that is renamed to one that is not compiled shows what was taken out.
 
 ## Changes of declarations
 What a change of a file means is told by its declarations, not by its lines. `DeclarationChange.Compare` gives the declarations that two versions of a source file do not share:
@@ -348,30 +350,60 @@ dotnet tool install --global Sundew.ChangeAnalysis.Versioning.Tool
 ```
 
 ```
-sva --packages <path> --baseline <path> [--check] [--below-one <mode>] [--result <file>]
+sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--baseline <path>] [--plugins <paths>] [--check] [--below-one <mode>] [--result <file>]
 ```
 
 | Option | |
 | --- | --- |
-| `--packages` | The packages to compare: a `.nupkg` file, a folder of `.nupkg` files such as the output of `dotnet pack`, or the folder of an extracted package. Symbol packages are not read. Required. |
-| `--baseline` | The packages that consumers have, usually the last release, in the same forms. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. Required. |
+| `--packages` | The packages to compare: a `.nupkg` file, a folder of `.nupkg` files such as the output of `dotnet pack`, or the folder of an extracted package. The symbol package (`.snupkg`) beside a `.nupkg` file is read for its debug information. The files that are read are not changes of the sources, wherever they are. Required. |
+| `--since` | What the changes are relative to, for the change source named before the `#`. Default: `tag:v.*`, the last release. `git`, the default source, takes `tag:<pattern>`, the latest tag that matches on the history of the checked out commit and is not a prerelease; `commit:<revision>`, that commit; or a revision, where its history and that of the checked out commit part. The version in the name of a tag, from its first number that is followed by a dot, such as `17.0.0` in `v.17.0.0` or `1.0.0` in `Http2-v1.0.0`, is that of the release. A revision such as `HEAD~1` names no release. |
+| `--repository` | A path inside the repository that the packages were built from, also through a symbolic link. Default: the current directory. |
+| `--baseline` | The packages that consumers have, in the same forms as `--packages`. Default: the packages of the version of the tag, see [Where the release comes from](#where-the-release-comes-from). Without `--since`, only the packages are compared and git plays no part. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. |
+| `--plugins` | Plugin assemblies, or directories whose assemblies are read, separated by `;`, for another change source than git, as for [`sia`](#plugins). |
 | `--check` | Fails when the version of a package is too low for its changes, see [The check](#the-check). |
 | `--below-one` | What a version below 1.0 needs: `shifted`, the default, one level less, so that a major change needs a new minor version; `strict`, the same as from 1.0. |
-| `--result` | Also writes the result to this file as JSON: the level, the findings and the check of each package. |
+| `--result` | Also writes the result to this file as JSON: the level, the findings with their files and lines, and the check of each package. |
 
 The packages are paired by id, and each package is compared with its baseline. The level of the changes goes to the standard output on its own, `major`, `minor`, `patch` or `none`, and nothing else does.
-It is the highest level of all packages, because the packages of a repository share their version. The findings go to the standard error:
+It is the highest level of all packages, because the packages of a repository share their version. The findings go to the standard error, with the file and the line of the declaration they are about when the changes of the sources say so:
 
 ```
+The changes since v.1.4.0 (9d0e8b1): 4 changed files.
 Shop 2.0.0 against 1.4.0: major changes; the version declares a major change.
-  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0, netstandard2.0)
+  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0, netstandard2.0) at Source/Shop/Order.cs(31) before the change
   MI01 minor: The framework net11.0 was added.
+  PA01 patch: The method 'Shop.Order.Send' changed, and the public API shows no difference for it. (Shop.dll, net10.0, netstandard2.0) at Source/Shop/Order.cs(18)
   PA07 patch: The file 'README.md' was changed.
+1 changed file is not shipped by any of the packages, which is no change (NO02): Source/Shop.Tests/OrderFixture.cs.
 Versioning: the changes are major, from 1 package compared with the baseline.
 ```
 
 A package without a package in the baseline is a first release: it has no level, and when no package has a baseline, nothing is written to the standard output.
-The exit code is 0 when the comparison ran, 1 with an error (SVA1001) when it could not run, such as for a path that does not exist, and 2 when `--check` found a version that is too low.
+The exit code is 0 when the comparison ran, 1 with an error (SVA1001) when it could not run or its result could not be written, such as for a path that does not exist, a NuGet.Config file that is not valid, or a release whose packages are not found, and 2 when `--check` found a version that is too low.
+
+### Where the release comes from
+The base of the changes is the latest release tag, `v.` and the version by default, so a repository that is released needs no option. The version in its name says which packages consumers have,
+and each of them is looked for in the global packages folder and then in the NuGet sources that a restore of its projects uses: those of the NuGet.Config files in the directory of the project and above it, package source mapping included.
+A package that the release did not have is told by its projects having been added since: their project files were added, and no file in their directories was there at the release.
+A package that no source has any version of, and whose project was not there at the release, such as one without assemblies, is taken to be new as well, and a warning says so.
+Any other package that is not found is an error, so that a release that cannot be compared does not pass the check.
+A build on a build server that fetches only the latest commit has no tags: `actions/checkout` needs `fetch-depth: 0`.
+
+### The changes of the sources
+The debug information of an assembly names the source files it was compiled from, and `dotnet pack` puts it in a symbol package beside each package when `IncludeSymbols` and `SymbolPackageFormat` `snupkg` are set, or it is embedded with `DebugType` `embedded`.
+A changed file belongs to the assemblies whose debug information names it, or that the project in its directory builds, which is what a file that was deleted has. Its two versions are compared by their declarations, with the preprocessor symbols of each framework:
+* **A declaration that changed** and for which the public API shows no difference is a patch change: its body (PA01), something that is not public API that was added or removed (PA02), or the using directives (PA10).
+  A finding of the public API is given the line of the declaration it is about instead, and the members that were added or removed with a type that was added or removed are part of the finding of the type.
+  A declaration that moved to another file of the assembly is written differently (PA04), or changed when its tokens changed as well.
+* **A file that moved to another project** left the assembly of the one and joined that of the other: its declarations were removed from the one and added to the other.
+* **A file whose text is not known** on a side of the change, such as one that a change source plugin gives without it, is a patch change (PA02), and a warning says that it is not analyzed.
+* **A file whose declarations did not change**, because only whitespace, comments or code that the preprocessor symbols leave out changed, is no change (NO01).
+* **The project file and the build files** that a shipped project is built with, `.props` and `.targets` files in its directory or above it, are a patch change (PA09), and a warning says that what they change besides what the packages show is not analyzed.
+  A build file in a directory that no project is in, such as `eng/Versions.props`, is taken to be imported by all shipped projects. One in the directory of a project, such as `build/Shop.targets`, belongs to that project, and one for projects that no package ships is no change (NO02).
+* **Resources** (`.resx`) of a shipped project are a patch change (PA10). Other files in the directory of a shipped project are named in a warning: what they change is not analyzed, and what is packed is compared with the package.
+* **Files that no package ships**, such as tests, samples and the files of the repository, are no change (NO02).
+
+An assembly without debug information is taken to be built from the files in the directory of its project, which is found by the name of the assembly, and a warning says so.
 
 ### What is compared
 For each target framework of either version, the assemblies that code for that framework compiles against in the baseline are compared with those it compiles against now, the ones in `ref/` when the package has them and in `lib/` otherwise.
@@ -384,12 +416,13 @@ So a framework that is replaced by a compatible one, such as `net8.0` by `netsta
   Other dependencies that are added, removed, lowered or raised to a new major version are minor changes (MI02), and one that is raised within its major version is a patch change (PA08), as is any change of a dependency that only the build uses.
 * **Other files and the metadata**, such as the README, the documentation files and the description, are compared by their content: a difference is a patch change (PA07). The commit of the repository is not compared, because it differs in every build.
 
-The assemblies of the dependencies tell their types apart. They are looked for among the packages on the same side, so that the packages of a repository find each other, and in the global packages folder, `NUGET_PACKAGES` or `~/.nuget/packages`.
-Nothing is downloaded: a type of a dependency that is not found is compared by its name, and the dependency is taken to have one assembly of its id.
+The assemblies of the dependencies tell their types apart. They are looked for among the packages on the same side, so that the packages of a repository find each other, in the global packages folder, `NUGET_PACKAGES` or `~/.nuget/packages`,
+and, unless only packages are compared, in the NuGet sources of the repository. A type of a dependency that is not found is compared by its name, and the dependency is taken to have one assembly of its id.
 The framework is the one that `sva` runs on, so a type that only a newer framework has is compared by its name as well.
 
 What a package has besides its API is not compared: the command line of a .NET tool, the properties, items and targets of MSBuild files, and the diagnostics and the generated code of analyzers.
-A warning (SVA1003) names them, and their level is your call. The bodies of members are not compared either: the assemblies of two builds always differ, so a package base cannot tell a patch change from none.
+A warning (SVA1003) names them, and their level is your call. The bodies of members are not compared either, because the assemblies of two builds always differ: the changes of the sources tell a patch change from none,
+and without them, with `--baseline` alone, a package base cannot.
 
 ### The check
 The version of a package declares a level against its baseline: a higher major version declares a major change, a higher minor version a minor one, and a higher patch version a patch change.
@@ -409,6 +442,7 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
   "level": "major",
   "check": true,
   "versionsBelowOne": "shifted",
+  "base": { "name": "v.1.4.0", "commit": "9d0e8b1c2a" },
   "packages": [
     {
       "id": "Shop",
@@ -422,19 +456,27 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
       "isVersionHighEnough": true,
       "otherContracts": [],
       "findings": [
-        { "rule": "MA18", "level": "major", "subject": "M:Shop.Order.Cancel", "message": "The method 'Shop.Order.Cancel()' was removed.", "assembly": "Shop.dll", "frameworks": [ "net10.0", "netstandard2.0" ] }
+        {
+          "rule": "MA18", "level": "major", "subject": "M:Shop.Order.Cancel", "message": "The method 'Shop.Order.Cancel()' was removed.", "assembly": "Shop.dll", "frameworks": [ "net10.0", "netstandard2.0" ],
+          "location": { "path": "Source/Shop/Order.cs", "line": 31, "isBeforeChange": true }
+        }
       ],
       "notes": []
     }
   ],
   "packagesWithoutBaseline": [],
-  "baselinePackagesNotFound": []
+  "baselinePackagesNotFound": [],
+  "unshippedFiles": [ "Source/Shop.Tests/OrderFixture.cs" ],
+  "unanalyzedFiles": []
 }
 ```
 
-* `subject`: the documentation comment id of a symbol, or the framework, assembly, dependency, file or metadata element that a finding is about.
-* `notes`: what could not be compared, such as an assembly that could not be read.
+* `base`: the base of the changes of the sources, such as the tag of the release, when they were compared.
+* `subject`: the documentation comment id of a symbol, the name of a declaration, or the framework, assembly, dependency, file or metadata element that a finding is about.
+* `location`: the file and the line of a finding, relative to the root of the repository; `isBeforeChange` when the line is one of the file before the change, as for what was removed. The line is 0 for a file as a whole.
+* `notes`: what could not be compared, such as an assembly that could not be read or a project file that changed.
 * `packagesWithoutBaseline` and `baselinePackagesNotFound`: the packages that could not be paired.
+* `unshippedFiles` and `unanalyzedFiles`: the changed files that no package ships, and those in the directories of shipped projects whose effect is not analyzed.
 
 ## The level of a change
 `Sundew.ChangeAnalysis.Versioning` tells what a change means for the version of a package: is it a major, a minor or a patch change?
@@ -523,6 +565,28 @@ else
 `PackageReader.Read` reads every package of a folder. An `IPackageSource` finds the dependencies of a package: `PackageSet` among packages that were read, and `GlobalPackagesFolder` in the global packages folder.
 `VersionLevels` gives the level that a version declares against another, and the level that a version below 1.0 needs.
 
+### Comparing the changes of sources
+`SourceComparer` relates the changes of a repository to the packages that were built from it, as [The changes of the sources](#the-changes-of-the-sources) describes, and adds them to the comparison of a package:
+
+```csharp
+var changes = await new GitChangeSource(repositoryPath, new GitWorkingTreeSinceTag("v.*")).GetChangesAsync();
+if (changes.TryGet(out var changeSet, out var changeError) && PackageReader.Read("artifacts").TryGet(out var packages, out var packageError))
+{
+    var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(repositoryPath));
+    foreach (var packageChanges in sourceComparison.Packages)
+    {
+        foreach (var change in packageChanges.Changes)
+        {
+            Console.WriteLine($"{change.Rule.Id} {change.Location}: {change.Message}");
+        }
+    }
+
+    // SourceComparer.Combine(comparison, sourceComparison.GetPackage(comparison.Package.Id)!) gives the findings of a comparison of packages their lines.
+}
+```
+
+A package has the debug information of the assemblies it runs with in `Package.DebugInformation`, read from a symbol package beside it, from its `.pdb` files or from the assemblies themselves.
+
 ## How it works
 
 ### 1. Reading the assemblies of a build
@@ -598,7 +662,7 @@ The analysis is conservative where it can be, and reports what it cannot relate 
 
 ## Requirements
 * `sia` needs the .NET 10 runtime or a later one, and the git command line.
-* `sva` needs the .NET 10 runtime or a later one.
+* `sva` needs the .NET 10 runtime or a later one, and the git command line unless only packages are compared.
 * The libraries need .NET 10 or later.
 * `Sundew.ChangeAnalysis.Git` needs the git command line.
 

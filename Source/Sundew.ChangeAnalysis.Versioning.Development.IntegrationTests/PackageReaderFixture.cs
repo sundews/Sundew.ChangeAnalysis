@@ -247,4 +247,33 @@ public class PackageReaderFixture
 
         GlobalPackagesFolder.GetDefaultPath().Should().Be(expected);
     }
+
+    [Test]
+    [Arguments(SampleSymbols.SymbolPackage)]
+    [Arguments(SampleSymbols.Packed)]
+    [Arguments(SampleSymbols.Embedded)]
+    [Arguments(SampleSymbols.None)]
+    public void ReadPackage_When_AssemblyHasDebugInformation_Then_ItShouldBeReadWhereverTheBuildPutIt(SampleSymbols symbols)
+    {
+        using var directory = new TemporaryDirectory();
+        var sourcePath = Path.Combine(directory.Create("source"), "Order.cs");
+        File.WriteAllText(sourcePath, "namespace Shop; public class Order { public void Send() { } }");
+        var path = new SamplePackage("Shop", "1.0.0").WithSources("net10.0", [sourcePath], symbols, ["RELEASE"]).Write(directory.Create("packages"));
+
+        var result = PackageReader.ReadPackage(path);
+
+        result.IsSuccess.Should().BeTrue();
+        if (symbols == SampleSymbols.None)
+        {
+            result.Value!.DebugInformation.Should().BeEmpty();
+            return;
+        }
+
+        var debugInformation = result.Value!.DebugInformation.Should().ContainSingle().Subject;
+        debugInformation.AssemblyPath.Should().Be("lib/net10.0/Shop.dll");
+        debugInformation.Framework.GetShortFolderName().Should().Be("net10.0");
+        debugInformation.DebugInformation.Documents.Should().Equal(sourcePath);
+        debugInformation.DebugInformation.GetParseOptions().PreprocessorSymbolNames.Should().Equal("RELEASE");
+        result.Value.Files.Should().NotContain(x => x.Path.EndsWith(".pdb", StringComparison.Ordinal));
+    }
 }

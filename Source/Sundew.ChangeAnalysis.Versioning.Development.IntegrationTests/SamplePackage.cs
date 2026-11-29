@@ -17,6 +17,7 @@ using System.Security;
 using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Emit;
 
 /// <summary>
 /// Builds a NuGet package for a test: a manifest, assemblies compiled from sources for target frameworks, dependencies and other files.
@@ -32,6 +33,7 @@ public sealed class SamplePackage(string id, string version)
         ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator).Select(x => (MetadataReference)MetadataReference.CreateFromFile(x)).ToImmutableArray();
 
     private readonly List<(string Path, byte[] Content)> files = [];
+    private readonly List<(string Path, byte[] Content)> symbolFiles = [];
     private readonly List<(string? Framework, string Element)> dependencies = [];
     private readonly List<(string Framework, string Name)> frameworkReferences = [];
     private readonly List<string> metadata = [];
@@ -64,6 +66,46 @@ public sealed class SamplePackage(string id, string version)
     {
         var name = assemblyName ?? id;
         this.files.Add(($"{folder}/{framework}/{name}.dll", Compile(name, source, references ?? [])));
+        return this;
+    }
+
+    /// <summary>
+    /// Compiles an assembly from source files into the folder of a framework, with debug information that names the files, the way a build compiles a project.
+    /// </summary>
+    /// <param name="framework">The short name of the framework, such as net10.0.</param>
+    /// <param name="sourceFilePaths">The full paths of the source files, which are read as they are now.</param>
+    /// <param name="symbols">Where the debug information goes.</param>
+    /// <param name="preprocessorSymbols">The preprocessor symbols that the files are parsed with.</param>
+    /// <param name="mappedRoot">A directory that the debug information names as <c>/_/</c>, the way a build on a build server writes the root of a repository, or <c>null</c>.</param>
+    /// <param name="assemblyName">The name of the assembly, the id of the package unless another one is given.</param>
+    /// <returns>This package.</returns>
+    public SamplePackage WithSources(string framework, IEnumerable<string> sourceFilePaths, SampleSymbols symbols = SampleSymbols.SymbolPackage, IEnumerable<string>? preprocessorSymbols = null, string? mappedRoot = null, string? assemblyName = null)
+    {
+        var name = assemblyName ?? id;
+        var parseOptions = ParseOptions.WithPreprocessorSymbols(preprocessorSymbols ?? []);
+        var syntaxTrees = sourceFilePaths.Select(x => CSharpSyntaxTree.ParseText(File.ReadAllText(x), parseOptions, MapPath(x, mappedRoot), Encoding.UTF8)).ToArray();
+        var compilation = CSharpCompilation.Create(name, syntaxTrees, FrameworkReferences, CompilationOptions);
+        using var stream = new MemoryStream();
+        using var symbolsStream = new MemoryStream();
+        var emitOptions = new EmitOptions(debugInformationFormat: symbols == SampleSymbols.Embedded ? DebugInformationFormat.Embedded : DebugInformationFormat.PortablePdb);
+        var result = compilation.Emit(stream, symbols is SampleSymbols.Embedded or SampleSymbols.None ? null : symbolsStream, options: emitOptions);
+        if (!result.Success)
+        {
+            throw new InvalidOperationException($"The sources of {id} do not compile:{Environment.NewLine}{string.Join(Environment.NewLine, result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error))}");
+        }
+
+        var assemblyPath = $"lib/{framework}/{name}.dll";
+        this.files.Add((assemblyPath, stream.ToArray()));
+        switch (symbols)
+        {
+            case SampleSymbols.SymbolPackage:
+                this.symbolFiles.Add((Path.ChangeExtension(assemblyPath, ".pdb"), symbolsStream.ToArray()));
+                break;
+            case SampleSymbols.Packed:
+                this.files.Add((Path.ChangeExtension(assemblyPath, ".pdb"), symbolsStream.ToArray()));
+                break;
+        }
+
         return this;
     }
 
@@ -172,6 +214,16 @@ public sealed class SamplePackage(string id, string version)
             Add(archive, filePath, content);
         }
 
+        if (this.symbolFiles.Count > 0)
+        {
+            using var symbolsArchive = ZipFile.Open(Path.ChangeExtension(path, ".snupkg"), ZipArchiveMode.Create);
+            Add(symbolsArchive, $"{id}.nuspec", Encoding.UTF8.GetBytes(this.GetManifest(commit)));
+            foreach (var (filePath, content) in this.symbolFiles)
+            {
+                Add(symbolsArchive, filePath, content);
+            }
+        }
+
         return path;
     }
 
@@ -190,6 +242,17 @@ public sealed class SamplePackage(string id, string version)
         File.WriteAllText(Path.Combine(versionPath, ".nupkg.metadata"), "{}");
         File.WriteAllText(packagePath + ".sha512", "hash");
         return versionPath;
+    }
+
+    private static string MapPath(string path, string? mappedRoot)
+    {
+        if (mappedRoot == null)
+        {
+            return path;
+        }
+
+        var relativePath = Path.GetRelativePath(mappedRoot, path).Replace('\\', '/');
+        return "/_/" + relativePath;
     }
 
     private static void Add(ZipArchive archive, string path, byte[] content)

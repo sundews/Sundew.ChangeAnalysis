@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using Sundew.Base;
 using Sundew.ChangeAnalysis.Git;
+using Sundew.ChangeAnalysis.ToolHost;
 
 /// <summary>
 /// The arguments of the tool.
@@ -44,7 +45,7 @@ internal sealed record ToolArguments(
                                         git, the default source, takes a commit, a branch or a tag. The changes are those between the commit where its
                                         history and that of the checked out commit part, and the files that were built, committed or not.
                                         HEAD gives what is not committed. commit:<revision> is that commit itself, and tag:<pattern>, such as
-                                        tag:v*, the latest tag that matches on the history of the checked out commit.
+                                        tag:v*, the latest tag that matches on the history of the checked out commit and is not a prerelease.
           --entry-points <name>         The plugin that finds the tests, such as tunit. Default: the one whose framework is among the assemblies.
           --plugins <paths>             Plugin assemblies, or directories whose assemblies are read, separated by ';'. Can be given more than once.
                                         Nothing else is loaded as a plugin. git and tunit are part of the tool.
@@ -54,7 +55,7 @@ internal sealed record ToolArguments(
     /// <summary>
     /// The separator of a scheme and its value in <c>--since</c>.
     /// </summary>
-    public const char SchemeSeparator = '#';
+    public const char SchemeSeparator = ChangeSourceArgument.SchemeSeparator;
 
     private const string AssembliesOption = "--assemblies";
     private const string RepositoryOption = "--repository";
@@ -67,15 +68,7 @@ internal sealed record ToolArguments(
     /// <summary>
     /// Gets the scheme of the change source and what the change source is given.
     /// </summary>
-    public (string Scheme, string Value) ChangeSource
-    {
-        get
-        {
-            // A revision on its own is a git revision. A git revision that contains a # needs the scheme: git#feature#1.
-            var separatorIndex = this.Since.IndexOf(SchemeSeparator);
-            return separatorIndex < 0 ? (GitChangeSourcePlugin.PluginScheme, this.Since) : (this.Since[..separatorIndex], this.Since[(separatorIndex + 1)..]);
-        }
-    }
+    public (string Scheme, string Value) ChangeSource => ChangeSourceArgument.Split(this.Since, GitChangeSourcePlugin.PluginScheme);
 
     /// <summary>
     /// Parses the specified command line arguments.

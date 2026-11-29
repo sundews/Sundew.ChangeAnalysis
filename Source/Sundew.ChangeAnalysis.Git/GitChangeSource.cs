@@ -229,18 +229,18 @@ public sealed class GitChangeSource : IChangeSource
         }
 
         // The tags on the history of the checked out commit, the highest version first. A repository without commits has neither, and git fails for it.
-        var tagsResult = await git.RunAsync(null, cancellationToken, "tag", "--list", "--merged", Head, "--sort=-version:refname", sinceTag.TagPattern).ConfigureAwait(false);
+        // Git sorts a version with a suffix after the same version without one, unless it is told that a suffix that starts with a dash is a prerelease.
+        var tagsResult = await git.RunAsync(null, cancellationToken, "-c", "versionsort.suffix=-", "tag", "--list", "--merged", Head, "--sort=-version:refname", sinceTag.TagPattern).ConfigureAwait(false);
         if (!tagsResult.TryGet(out var tagsCommandResult, out var tagsError))
         {
             return R.Error(tagsError);
         }
 
-        var tag = tagsCommandResult.ExitCode == 0
-            ? tagsCommandResult.GetText().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault()
-            : null;
+        var tags = tagsCommandResult.ExitCode == 0 ? tagsCommandResult.GetText().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
+        var tag = tags.FirstOrDefault(x => !sinceTag.SkipPrereleases || !GitWorkingTreeSinceTag.IsPrerelease(x));
         if (tag == null)
         {
-            return R.Error(GitError._NoMatchingTag(sinceTag.TagPattern));
+            return R.Error(tags.Length == 0 ? GitError._NoMatchingTag(sinceTag.TagPattern) : GitError._OnlyPrereleaseTags(sinceTag.TagPattern));
         }
 
         // A branch can have the name of a tag, so the tag is asked for as a tag.
@@ -355,19 +355,18 @@ public sealed class GitChangeSource : IChangeSource
         {
             var oldIndex = -1;
             var newIndex = -1;
-            if (this.HasText(path))
-            {
-                if (status is not ('A' or 'C'))
-                {
-                    oldIndex = objectNames.Count;
-                    objectNames.Add($"{oldRevision}:{oldPath}");
-                }
 
-                if (status != 'D' && newRevision != null)
-                {
-                    newIndex = objectNames.Count;
-                    objectNames.Add($"{newRevision}:{path}");
-                }
+            // Each side has text when its own path is that of a text file: a file renamed to another extension has the text it had.
+            if (status is not ('A' or 'C') && this.HasText(oldPath))
+            {
+                oldIndex = objectNames.Count;
+                objectNames.Add($"{oldRevision}:{oldPath}");
+            }
+
+            if (status != 'D' && newRevision != null && this.HasText(path))
+            {
+                newIndex = objectNames.Count;
+                objectNames.Add($"{newRevision}:{path}");
             }
 
             objectIndices.Add((oldIndex, newIndex));

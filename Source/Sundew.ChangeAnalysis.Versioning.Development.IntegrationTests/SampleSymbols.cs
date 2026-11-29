@@ -1,29 +1,34 @@
 ﻿// --------------------------------------------------------------------------------------------------------------------
-// <copyright file="FileChange.cs" company="Sundews">
+// <copyright file="SampleSymbols.cs" company="Sundews">
 // Copyright (c) Sundews. All rights reserved.
 // Licensed under the MIT license. See LICENSE file in the project root for full license information.
 // </copyright>
 // --------------------------------------------------------------------------------------------------------------------
 
-namespace Sundew.ChangeAnalysis.Versioning.Packaging;
+namespace Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 
 /// <summary>
-/// How a file of a package changed.
+/// Where a sample package has the debug information of an assembly.
 /// </summary>
-public enum FileChange
+public enum SampleSymbols
 {
     /// <summary>
-    /// The file was added.
+    /// In the symbol package beside the package, as a build on a build server packs it.
     /// </summary>
-    Added,
+    SymbolPackage,
 
     /// <summary>
-    /// The file was removed.
+    /// As a .pdb file beside the assembly in the package.
     /// </summary>
-    Removed,
+    Packed,
 
     /// <summary>
-    /// The content of the file changed.
+    /// In the assembly itself.
     /// </summary>
-    Changed,
+    Embedded,
+
+    /// <summary>
+    /// Nowhere.
+    /// </summary>
+    None,
 }

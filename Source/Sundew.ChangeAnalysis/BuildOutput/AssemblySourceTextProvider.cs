@@ -47,22 +47,11 @@ public sealed class AssemblySourceTextProvider : ISourceTextProvider
     }
 
     /// <summary>
-    /// Gets the text of the specified source file.
-    /// </summary>
-    /// <param name="filePath">The full path of the file.</param>
-    /// <returns>The text of the file, or the text that the debug information of an assembly has for it, or <c>null</c> when neither is there.</returns>
-    public string? GetText(string filePath)
-    {
-        return FileSourceTextProvider.Instance.GetText(filePath)
-               ?? (this.embeddedDocuments.TryGetValue(filePath, out var embeddedDocument) ? DebugInformation.ReadEmbeddedText(embeddedDocument.AssemblyFilePath, embeddedDocument.Document) : null);
-    }
-
-    /// <summary>
     /// Creates the provider for the source files of assemblies whose debug information was read already.
     /// </summary>
     /// <param name="assemblies">The full paths of the assemblies and their debug information, with the paths of the source files as they are on disk.</param>
     /// <returns>The provider.</returns>
-    internal static AssemblySourceTextProvider Create(IEnumerable<(string AssemblyFilePath, DebugInformation DebugInformation)> assemblies)
+    public static AssemblySourceTextProvider Create(IEnumerable<(string AssemblyFilePath, DebugInformation DebugInformation)> assemblies)
     {
         var embeddedDocuments = new Dictionary<string, (string AssemblyFilePath, string Document)>(PathComparer);
         foreach (var (assemblyFilePath, debugInformation) in assemblies)
@@ -71,6 +60,17 @@ public sealed class AssemblySourceTextProvider : ISourceTextProvider
         }
 
         return new AssemblySourceTextProvider(embeddedDocuments);
+    }
+
+    /// <summary>
+    /// Gets the text of the specified source file.
+    /// </summary>
+    /// <param name="filePath">The full path of the file.</param>
+    /// <returns>The text of the file, or the text that the debug information of an assembly has for it, or <c>null</c> when neither is there.</returns>
+    public string? GetText(string filePath)
+    {
+        return FileSourceTextProvider.Instance.GetText(filePath)
+               ?? (this.embeddedDocuments.TryGetValue(filePath, out var embeddedDocument) ? DebugInformation.ReadEmbeddedText(embeddedDocument.AssemblyFilePath, embeddedDocument.Document) : null);
     }
 
     private static void Add(Dictionary<string, (string AssemblyFilePath, string Document)> embeddedDocuments, string assemblyFilePath, DebugInformation debugInformation)

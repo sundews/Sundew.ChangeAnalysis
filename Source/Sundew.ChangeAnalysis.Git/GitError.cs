@@ -46,6 +46,12 @@ public closed partial record GitError(string Message) : ChangeSourceError(Messag
     public sealed partial record NoMatchingTag(string TagPattern) : GitError($"No tag that matches '{TagPattern}' is on the history of the checked out commit. A clone that was made without tags has none: fetch the tags.");
 
     /// <summary>
+    /// The tags on the history of the checked out commit that match the pattern are all those of prereleases, which are passed over.
+    /// </summary>
+    /// <param name="TagPattern">The pattern.</param>
+    public sealed partial record OnlyPrereleaseTags(string TagPattern) : GitError($"The tags that match '{TagPattern}' on the history of the checked out commit are all those of prereleases, which are passed over: there is no release to compare with.");
+
+    /// <summary>
     /// A git command failed.
     /// </summary>
     /// <param name="Arguments">The arguments git was run with.</param>

@@ -10,15 +10,19 @@
     <!-- Installing the tool creates the command that starts it, on every platform, so it needs no executable of its own. -->
     <UseAppHost>false</UseAppHost>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Description>A .NET tool that tells whether the changes between two versions of NuGet packages are major, minor or patch changes, from the public API of their assemblies, their frameworks, dependencies and files, and checks the version of the packages against it.</Description>
+    <Description>A .NET tool that tells whether the changes since the last release are major, minor or patch changes, from the changes of the sources in git and from the packages of the build compared with those of the release: the public API of their assemblies, their frameworks, dependencies and files. It checks the version of the packages against it.</Description>
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="NuGet.Protocol" />
     <PackageReference Include="Sundew.Base.Collections.Immutable" />
     <PackageReference Include="Sundew.Base.Primitives" />
+    <!-- NuGet.Packaging asks for a version with known vulnerabilities, which the build refuses. -->
+    <PackageReference Include="System.Security.Cryptography.Pkcs" />
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.Git\Sundew.ChangeAnalysis.Git.csproj" />
     <ProjectReference Include="..\Sundew.ChangeAnalysis.ToolHost\Sundew.ChangeAnalysis.ToolHost.csproj" />
     <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
   </ItemGroup>

@@ -10,10 +10,12 @@
     <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
   </ItemGroup>
 
-  <!-- The sample packages are built the same way as in the tests of the library. -->
+  <!-- The sample packages are built the same way as in the tests of the library, and the sample repositories as in the tests of git. -->
   <ItemGroup>
     <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\SamplePackage.cs" Link="SamplePackage.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\SampleSymbols.cs" Link="SampleSymbols.cs" />
     <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\TemporaryDirectory.cs" Link="TemporaryDirectory.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.Git.Development.IntegrationTests\TemporaryRepository.cs" Link="TemporaryRepository.cs" />
   </ItemGroup>
 
   <!--

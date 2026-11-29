@@ -49,7 +49,7 @@ public static class AssemblyIndexer
         IEnumerable<string>? referencedAssemblyNames = null)
     {
         var fullPath = Path.GetFullPath(assemblyFilePath);
-        var debugInformation = DebugInformation.ReadFor(fullPath).Map(SourceRoot.Order(sourceRoots ?? []));
+        var debugInformation = DebugInformation.ReadFor(fullPath).Map(sourceRoots ?? []);
         return Create(fullPath, debugInformation, codeBaseAssemblyNames, entryPointProviders, searchDirectories, projectFilePath, referencedAssemblyNames);
     }
 
@@ -80,7 +80,7 @@ public static class AssemblyIndexer
         IEnumerable<string>? referencedAssemblyNames = null)
     {
         using var assembly = AssemblyDefinition.ReadAssembly(assemblyStream, new ReaderParameters { AssemblyResolver = assemblyResolver });
-        var debugInformation = (symbolsStream == null ? DebugInformation.None : DebugInformation.Read(symbolsStream)).Map(SourceRoot.Order(sourceRoots ?? []));
+        var debugInformation = (symbolsStream == null ? DebugInformation.None : DebugInformation.Read(symbolsStream)).Map(sourceRoots ?? []);
         debugInformation = debugInformation with
         {
             LanguageVersion = debugInformation.LanguageVersion ?? languageVersion,

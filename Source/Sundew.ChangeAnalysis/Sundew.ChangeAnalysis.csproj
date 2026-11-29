@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <TargetFrameworks>net11.0;net10.0</TargetFrameworks>
-    <Description>The core of Sundew.ChangeAnalysis, which its features share: change sources and the changes of files they provide, the comparison of the declarations of two versions of a C# file, and what the debug information of a build tells about how an assembly was compiled.</Description>
+    <Description>The core of Sundew.ChangeAnalysis, which its features share: change sources and the changes of files they provide, the comparison of the declarations of two versions of a C# file, what the debug information of a build tells about how an assembly was compiled, and the projects of a build output.</Description>
   </PropertyGroup>
 
   <ItemGroup>
@@ -10,11 +10,6 @@
     <PackageReference Include="Sundew.Base.Collections.Immutable" />
     <PackageReference Include="Sundew.Base.Primitives" />
     <PackageReference Include="Sundew.DiscriminatedUnions" />
-  </ItemGroup>
-
-  <!-- What the debug information of an assembly tells is internal until it gets a public shape, so the package that is built on it is a friend. -->
-  <ItemGroup>
-    <InternalsVisibleTo Include="Sundew.ChangeAnalysis.Impact.Cecil" />
   </ItemGroup>
 
 </Project>

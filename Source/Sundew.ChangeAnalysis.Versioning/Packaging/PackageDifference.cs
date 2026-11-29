@@ -93,7 +93,7 @@ public closed partial record PackageDifference(string Subject, string Message)
     /// </summary>
     /// <param name="Path">The path of the file in the package.</param>
     /// <param name="Change">How it changed.</param>
-    public sealed partial record PackedFileChanged(string Path, FileChange Change)
+    public sealed partial record PackedFileChanged(string Path, PackedFileChange Change)
         : PackageDifference(Path, $"The file '{Path}' was {Change.ToString().ToLowerInvariant()}.");
 
     /// <summary>

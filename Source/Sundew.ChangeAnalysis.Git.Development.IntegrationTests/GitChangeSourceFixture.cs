@@ -63,6 +63,33 @@ public class GitChangeSourceFixture
     }
 
     [Test]
+    [Arguments(true)]
+    [Arguments(false)]
+    public async Task GetChangesAsync_When_ASourceFileWasRenamedToAFileThatIsNotASourceFile_Then_ItsOldTextShouldBeKnown(bool isCommitted)
+    {
+        const string helper = "internal static class Helper\n{\n}\n";
+        using var repository = new TemporaryRepository();
+        var oldPath = repository.Write("Source/Shop/Helper.cs", helper);
+        repository.Commit("First");
+        repository.Move("Source/Shop/Helper.cs", "Source/Shop/Helper.cs.txt");
+        if (isCommitted)
+        {
+            repository.Commit("Second");
+        }
+        else
+        {
+            repository.Git("add", "--all");
+        }
+
+        var testee = new GitChangeSource(repository.Path, isCommitted ? new GitCommit("HEAD") : new GitWorkingTree());
+
+        var result = await testee.GetChangesAsync();
+
+        result.IsSuccess.Should().BeTrue();
+        result.Value!.FileChanges.Should().Equal(new RenamedFile(oldPath, repository.GetPath("Source/Shop/Helper.cs.txt"), helper, null));
+    }
+
+    [Test]
     public async Task GetChangesAsync_When_CommitIsTheFirstOne_Then_EveryFileShouldBeAdded()
     {
         using var repository = new TemporaryRepository();
@@ -420,6 +447,45 @@ public class GitChangeSourceFixture
         result.IsSuccess.Should().BeTrue();
         result.Value!.FileChanges.OrderBy(x => x.Path).Should().Equal(new ModifiedFile(path, Second, Third), new AddedFile(fixPath, "public class Fix;"));
         result.Value.Bases.Should().Equal(new ChangeBase(release, "v.10.0.0"));
+    }
+
+    [Test]
+    [Arguments(true, "v.2.0.0")]
+    [Arguments(false, "v.2.1.0-beta.1")]
+    public async Task GetChangesAsync_When_LatestTagIsAPrerelease_Then_TheLatestReleaseShouldBeTheBaseUnlessPrereleasesAreIncluded(bool skipPrereleases, string expectedTag)
+    {
+        using var repository = new TemporaryRepository();
+        repository.Write(CalculatorPath, First);
+        repository.Commit("First");
+        repository.Git("tag", "v.2.0.0-beta.1");
+        repository.Write(CalculatorPath, Second);
+        var release = repository.Commit("Second");
+
+        // A prerelease of a version comes before the version itself, also when it was tagged later.
+        repository.Git("tag", "v.2.0.0");
+        repository.Git("tag", "v.2.0.0-rc.1");
+        repository.Write(CalculatorPath, Third);
+        var prerelease = repository.Commit("Third");
+        repository.Git("tag", "v.2.1.0-beta.1");
+        var testee = new GitChangeSource(repository.Path, new GitWorkingTreeSinceTag("v.*", SkipPrereleases: skipPrereleases));
+
+        var result = await testee.GetChangesAsync();
+
+        result.IsSuccess.Should().BeTrue();
+        result.Value!.Bases.Should().Equal(new ChangeBase(skipPrereleases ? release : prerelease, expectedTag));
+    }
+
+    [Test]
+    [Arguments("v.2.0.0-beta.1", true)]
+    [Arguments("v.2.0.0", false)]
+    [Arguments("release-2.0.0", false)]
+    [Arguments("release-2.0.0-rc", true)]
+    [Arguments("latest", false)]
+    public void IsPrerelease_When_TagIsNamed_Then_ResultShouldTellWhetherItsVersionHasADash(string tagName, bool expectedResult)
+    {
+        var result = GitWorkingTreeSinceTag.IsPrerelease(tagName);
+
+        result.Should().Be(expectedResult);
     }
 
     [Test]

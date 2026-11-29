@@ -9,6 +9,7 @@ namespace Sundew.ChangeAnalysis.Versioning.Packaging;
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using NuGet.Versioning;
@@ -50,20 +51,31 @@ public sealed class GlobalPackagesFolder : IPackageSource
     /// <inheritdoc/>
     public Package? Find(string id, VersionRange versionRange)
     {
-        var idPath = System.IO.Path.Combine(this.Path, id.ToLowerInvariant());
-        if (!Directory.Exists(idPath))
-        {
-            return null;
-        }
-
-        var versions = Directory.GetDirectories(idPath).Select(x => NuGetVersion.TryParse(System.IO.Path.GetFileName(x), out var version) ? version : null).OfType<NuGetVersion>();
-        var bestVersion = versionRange.FindBestMatch(versions);
+        var bestVersion = versionRange.FindBestMatch(this.GetVersions(id));
         if (bestVersion == null)
         {
             return null;
         }
 
-        var versionPath = System.IO.Path.Combine(idPath, bestVersion.ToNormalizedString().ToLowerInvariant());
+        var versionPath = System.IO.Path.Combine(this.Path, id.ToLowerInvariant(), bestVersion.ToNormalizedString().ToLowerInvariant());
         return this.packages.GetOrAdd(versionPath, static x => PackageReader.ReadPackage(x).TryGet(out var package, out _) ? package : null);
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether the folder has a version of the specified package.
+    /// </summary>
+    /// <param name="id">The id of the package.</param>
+    /// <returns><c>true</c> when the folder has a version of the package.</returns>
+    public bool Contains(string id)
+    {
+        return this.GetVersions(id).Any();
+    }
+
+    private IEnumerable<NuGetVersion> GetVersions(string id)
+    {
+        var idPath = System.IO.Path.Combine(this.Path, id.ToLowerInvariant());
+        return Directory.Exists(idPath)
+            ? Directory.GetDirectories(idPath).Select(x => NuGetVersion.TryParse(System.IO.Path.GetFileName(x), out var version) ? version : null).OfType<NuGetVersion>().ToList()
+            : [];
     }
 }

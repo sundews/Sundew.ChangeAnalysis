@@ -23,7 +23,8 @@ using Sundew.ChangeAnalysis.Plugins;
 /// <item>A revision on its own, such as <c>origin/main</c>: the commit where the history of the revision and that of the checked out commit part.
 /// That gives what a branch changed since it left the other one, whatever has happened there since.</item>
 /// <item><c>commit:</c> and a revision: that commit itself, also when it is not on the history of the checked out commit, such as a release that was made from another branch.</item>
-/// <item><c>tag:</c> and a pattern, such as <c>tag:v*</c>: the latest tag that matches the pattern and is on the history of the checked out commit, such as the last release.</item>
+/// <item><c>tag:</c> and a pattern, such as <c>tag:v*</c>: the latest tag that matches the pattern and is on the history of the checked out commit, such as the last release.
+/// The tags of prereleases are passed over, see <see cref="GitWorkingTreeSinceTag.IsPrerelease"/>.</item>
 /// </list>
 /// </summary>
 public sealed class GitChangeSourcePlugin : IChangeSourcePlugin

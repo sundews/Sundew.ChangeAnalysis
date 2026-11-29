@@ -239,7 +239,7 @@ public static class PackageComparer
         var files = package.Files.ToDictionary(x => x.Path, x => x.Hash, StringComparer.OrdinalIgnoreCase);
         foreach (var path in baseFiles.Keys.Union(files.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal))
         {
-            var change = !files.TryGetValue(path, out var hash) ? FileChange.Removed : !baseFiles.TryGetValue(path, out var baseHash) ? FileChange.Added : hash == baseHash ? (FileChange?)null : FileChange.Changed;
+            var change = !files.TryGetValue(path, out var hash) ? PackedFileChange.Removed : !baseFiles.TryGetValue(path, out var baseHash) ? PackedFileChange.Added : hash == baseHash ? (PackedFileChange?)null : PackedFileChange.Changed;
             if (change != null)
             {
                 findings.Add(new PackageDifference.PackedFileChanged(path, change.Value));
