@@ -108,7 +108,7 @@ public static class SourceComparer
                     changes[assembly.Package.Id].Add(new SourceChange(VersioningRules.BuildFileChanged, relativePath, message, assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
                     if (isProjectFile)
                     {
-                        notes[assembly.Package.Id].Add($"The project file {relativePath} of {assembly.Package} changed: the frameworks, the dependencies and the files of the package are compared, and what else it changes is not analyzed.");
+                        notes[assembly.Package.Id].Add($"The project file {relativePath} of {assembly.Package} changed: {DescribeCompared(options, "package")}");
                     }
                 }
 
@@ -118,8 +118,8 @@ public static class SourceComparer
                     var packageCount = buildFileOwners.Select(x => x.Package).Distinct().Count();
                     var packagesText = packageCount == 1 ? $"{buildFileOwners[0].Package} is" : $"{packageCount} packages are";
                     repositoryNotes.Add(isImported
-                        ? $"The build file {relativePath} changed, which is in the directory of no project, so it is taken to be one that the shipped projects import, and {packagesText} taken to be built with it: the frameworks, the dependencies and the files of the packages are compared, and what else it changes is not analyzed."
-                        : $"The build file {relativePath} changed, which {packagesText} built with: the frameworks, the dependencies and the files of the packages are compared, and what else it changes is not analyzed.");
+                        ? $"The build file {relativePath} changed, which is in the directory of no project, so it is taken to be one that the shipped projects import, and {packagesText} taken to be built with it: {DescribeCompared(options, "packages")}"
+                        : $"The build file {relativePath} changed, which {packagesText} built with: {DescribeCompared(options, "packages")}");
                 }
 
                 continue;
@@ -513,6 +513,14 @@ public static class SourceComparer
         var ownKeys = change is ModifiedDeclaration modifiedDeclaration ? [modifiedDeclaration.OldDeclaration.Key, modifiedDeclaration.Declaration.Key] : new[] { change.Declaration.Key };
         var shape = GetShape(change.Declaration);
         return shapes[shape].All(x => ownKeys.Contains(x, StringComparer.Ordinal)) && (change is not ModifiedDeclaration modified || shapes[GetShape(modified.OldDeclaration)].All(x => ownKeys.Contains(x, StringComparer.Ordinal)));
+    }
+
+    private static string DescribeCompared(SourceComparisonOptions options, string packages)
+    {
+        // Against packages, what a project file changes in the packages is compared. Against the sources of the base, both versions are compiled with the project as it is.
+        return options.ComparesPackages
+            ? $"the frameworks, the dependencies and the files of the {packages} are compared, and what else it changes is not analyzed."
+            : "the sources at the base are compiled with the projects as they are now, so what it changes is not analyzed.";
     }
 
     private static (VersioningRule Rule, string Message) Classify(DeclarationChange change)

@@ -26,6 +26,7 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <param name="Check">Whether the tool fails when the version of a package is too low for its changes.</param>
 /// <param name="VersionsBelowOne">What a version below 1.0 needs.</param>
 /// <param name="ResultFilePath">The path of the file the result is written to, or <c>null</c> to write no file.</param>
+/// <param name="Base">What the packages are compared with when no baseline is given, or <c>null</c> for the packages of the release when the base of the changes has a version in its name, and its sources otherwise.</param>
 internal sealed record ToolArguments(
     string PackagesPath,
     string? BaselinePath,
@@ -34,7 +35,8 @@ internal sealed record ToolArguments(
     ImmutableArray<string> PluginPaths,
     bool Check,
     VersionsBelowOne VersionsBelowOne,
-    string? ResultFilePath)
+    string? ResultFilePath,
+    BaseKind? Base = null)
 {
     /// <summary>
     /// The description of the arguments.
@@ -58,6 +60,10 @@ internal sealed record ToolArguments(
           --baseline <path>             The packages that consumers have, in the same forms as --packages. Default: the packages of the version of the
                                         tag, from the global packages folder or the NuGet sources of the repository. Without --since, only the packages
                                         are compared, and git plays no part.
+          --base <kind>                 What the packages are compared with when --baseline is not given. release: the packages of the version in the
+                                        name of the base. sources: the sources as they were at the base, compiled again from what the debug information
+                                        of the build records, for a pull request or a repository without a release; the frameworks, dependencies and
+                                        files of the packages are then not compared. Default: release when the base has a version, sources otherwise.
           --plugins <paths>             Plugin assemblies, or directories whose assemblies are read, separated by ';'. Can be given more than once.
                                         Nothing else is loaded as a plugin. git is part of the tool.
           --check                       Fails when the version of a package is too low for its changes. Against its baseline, a higher major version
@@ -83,6 +89,7 @@ internal sealed record ToolArguments(
     private const string CheckOption = "--check";
     private const string BelowOneOption = "--below-one";
     private const string ResultOption = "--result";
+    private const string BaseOption = "--base";
     private const char PathSeparator = ';';
 
     /// <summary>
@@ -110,6 +117,7 @@ internal sealed record ToolArguments(
         var check = false;
         var versionsBelowOne = VersionsBelowOne.Shifted;
         string? resultFilePath = null;
+        BaseKind? baseKind = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var option = arguments[index];
@@ -119,7 +127,7 @@ internal sealed record ToolArguments(
                 continue;
             }
 
-            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption))
+            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption))
             {
                 return R.Error($"The option '{option}' is not known.");
             }
@@ -154,6 +162,14 @@ internal sealed record ToolArguments(
                     }
 
                     break;
+                case BaseOption:
+                    if (!Enum.TryParse<BaseKind>(value, true, out var parsedBaseKind) || int.TryParse(value, out _))
+                    {
+                        return R.Error($"The value '{value}' of '{BaseOption}' is neither release nor sources.");
+                    }
+
+                    baseKind = parsedBaseKind;
+                    break;
                 default:
                     resultFilePath = value;
                     break;
@@ -165,6 +181,11 @@ internal sealed record ToolArguments(
             return R.Error($"The option '{PackagesOption}' is required.");
         }
 
-        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), check, versionsBelowOne, resultFilePath));
+        if (baseKind != null && baselinePath != null)
+        {
+            return R.Error($"The options '{BaseOption}' and '{BaselineOption}' cannot be given together: a baseline is what the packages are compared with.");
+        }
+
+        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), check, versionsBelowOne, resultFilePath, baseKind));
     }
 }

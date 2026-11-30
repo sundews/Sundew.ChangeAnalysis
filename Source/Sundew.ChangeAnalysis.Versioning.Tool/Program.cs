@@ -15,6 +15,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using NuGet.Versioning;
 using Sundew.Base.Collections.Immutable;
+using Sundew.ChangeAnalysis.BuildOutput;
 using Sundew.ChangeAnalysis.Changes;
 using Sundew.ChangeAnalysis.Git;
 using Sundew.ChangeAnalysis.ToolHost;
@@ -132,7 +133,11 @@ internal static class Program
         }
 
         var changeBase = changeSet.Bases.FirstOrDefault();
-        var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(rootDirectory), cancellationToken);
+
+        // Without packages of a release, the packages are compared with their sources as they were at the base.
+        var foundVersion = GetVersion(changeSet.Bases);
+        var isSourceBase = givenBaseline == null && (arguments.Base ?? (foundVersion == null ? BaseKind.Sources : BaseKind.Release)) == BaseKind.Sources;
+        var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(rootDirectory) { ComparesPackages = !isSourceBase }, cancellationToken);
 
         // A package is looked for in the NuGet sources that a restore of its project uses.
         var settingsDirectories = packages.ToDictionary(x => x.Id, x => GetSettingsDirectories(sourceComparison.GetPackage(x.Id), Path.GetFullPath(arguments.RepositoryPath)), StringComparer.OrdinalIgnoreCase);
@@ -156,9 +161,28 @@ internal static class Program
                 return Finish(arguments, packages, givenBaseline, [globalPackages, .. feeds], sourceContext, cancellationToken);
             }
 
-            if (GetVersion(changeSet.Bases) is not { } baseVersion)
+            if (isSourceBase)
             {
-                return Fail($"The base {Describe(changeBase)} of the changes has no version in its name, so which packages consumers have is not known: give them with --baseline, or name the tag of a release with --since tag:<pattern>.");
+                if (foundVersion == null && arguments.Check)
+                {
+                    Diagnostics.WriteWarning(WarningCode, $"The base {Describe(changeBase)} of the changes has no version in its name, so the versions of the packages are not checked.");
+                }
+
+                // A package whose projects were added since is a first release, and so is one with nothing to compile whose project was not there at the base, such as a tool.
+                var sourceBaseOptions = new SourceBaseOptions(rootDirectory) { BaseVersion = foundVersion, BaseCommit = changeBase?.Id };
+                return Finish(
+                    arguments,
+                    packages,
+                    package => sourceComparison.GetPackage(package.Id) is var sourceChanges && (sourceChanges is { IsAddedSinceBase: true, HasProjectFromBase: false } || (sourceChanges?.HasProjectFromBase != true && !package.DebugInformation.Any(x => x.CompilationInputs.CanCompile) && IsProjectAddedSinceBase(package.Id, rootDirectory, changeSet)))
+                        ? null
+                        : SourceBaseComparer.Compare(package, changeSet, sourceBaseOptions, sourceChanges, cancellationToken),
+                    [],
+                    sourceContext);
+            }
+
+            if (foundVersion is not { } baseVersion)
+            {
+                return Fail($"The base {Describe(changeBase)} of the changes has no version in its name, so which packages consumers have is not known: give them with --baseline, name the tag of a release with --since tag:<pattern>, or compare with the sources with --base sources.");
             }
 
             // The packages of a release are those of its version. A package whose projects were all added since is new, and the release did not have it,
@@ -193,7 +217,7 @@ internal static class Program
             {
                 WriteProblems(feeds);
                 var sourceNames = DescribeSources(feeds);
-                return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({sourceNames}). Give them with --baseline.");
+                return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({sourceNames}). Give them with --baseline, or compare with the sources with --base sources.");
             }
 
             return Finish(arguments, packages, foundBaseline, [globalPackages, .. feeds], sourceContext, cancellationToken);
@@ -215,18 +239,28 @@ internal static class Program
             DependencySources = [new PackageSet(packages), .. sources],
         };
 
+        var notFound = baseline.Where(x => !packages.Any(package => string.Equals(package.Id, x.Id, StringComparison.OrdinalIgnoreCase))).ToList();
+        return Finish(
+            arguments,
+            packages,
+            package => baseline.FirstOrDefault(x => string.Equals(x.Id, package.Id, StringComparison.OrdinalIgnoreCase)) is { } basePackage ? PackageComparer.Compare(basePackage, package, options, cancellationToken) : null,
+            notFound,
+            sourceContext);
+    }
+
+    private static int Finish(ToolArguments arguments, IReadOnlyList<Package> packages, Func<Package, PackageComparison?> compare, List<Package> notFound, SourceContext? sourceContext)
+    {
         var results = new List<PackageResult>();
         var withoutBaseline = new List<Package>();
         foreach (var package in packages)
         {
-            var basePackage = baseline.FirstOrDefault(x => string.Equals(x.Id, package.Id, StringComparison.OrdinalIgnoreCase));
-            if (basePackage == null)
+            // A package without a base is a first release.
+            if (compare(package) is not { } comparison)
             {
                 withoutBaseline.Add(package);
                 continue;
             }
 
-            var comparison = PackageComparer.Compare(basePackage, package, options, cancellationToken);
             if (sourceContext?.Comparison.GetPackage(package.Id) is { } sourceChanges)
             {
                 comparison = SourceComparer.Combine(comparison, sourceChanges);
@@ -235,7 +269,6 @@ internal static class Program
             results.Add(new PackageResult(comparison, comparison.GetRequiredLevel(arguments.VersionsBelowOne)));
         }
 
-        var notFound = baseline.Where(x => !packages.Any(package => string.Equals(package.Id, x.Id, StringComparison.OrdinalIgnoreCase))).ToList();
         Report(results, withoutBaseline, notFound, sourceContext);
 
         // Without a baseline there is no level, and nothing is written. The level is written before the result file, which can fail.
@@ -287,7 +320,9 @@ internal static class Program
         {
             var comparison = result.Comparison;
             var belowOne = result.RequiredLevel != comparison.Level ? $", which needs {DescribeDeclared(result.RequiredLevel)} below 1.0" : string.Empty;
-            Console.Error.WriteLine($"{comparison.Package} against {comparison.BasePackage.Version.ToNormalizedString()}: {DescribeLevel(comparison.Level)}{belowOne}; the version declares {DescribeDeclared(comparison.DeclaredLevel)}.");
+            var against = comparison.IsSourceBase ? $"the sources of {Describe(sourceContext?.Base)}" : comparison.BasePackage.Version.ToNormalizedString();
+            var declared = comparison.IsBaseVersionKnown ? $"; the version declares {DescribeDeclared(comparison.DeclaredLevel)}" : string.Empty;
+            Console.Error.WriteLine($"{comparison.Package} against {against}: {DescribeLevel(comparison.Level)}{belowOne}{declared}.");
             foreach (var finding in comparison.Findings)
             {
                 var where = new[] { finding.Assembly ?? string.Empty, string.Join(", ", finding.Frameworks) }.Where(x => x.Length > 0).ToArray();
@@ -384,6 +419,14 @@ internal static class Program
     {
         var projectFilePaths = sourceChanges?.ProjectFilePaths ?? ValueArray<string>.Empty;
         return projectFilePaths.Count == 0 ? [repositoryDirectory] : projectFilePaths.Select(GetSettingsDirectory).Distinct(PathComparer).ToList();
+    }
+
+    private static bool IsProjectAddedSinceBase(string packageId, string rootDirectory, ChangeSet changeSet)
+    {
+        // A package without assemblies, such as one that only brings others or a tool, is packed by the project with its name. When it is not found, whether the package is new is not known.
+        var physicalPath = new PhysicalPath();
+        return BuildOutputReader.FindProjectFile(rootDirectory, packageId) is { } projectFilePath
+            && changeSet.FileChanges.Any(x => x is AddedFile && PathComparer.Equals(physicalPath.GetFile(x.Path), physicalPath.GetFile(projectFilePath)));
     }
 
     private static string GetSettingsDirectory(string projectFilePath)

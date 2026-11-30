@@ -106,7 +106,7 @@ public class GitFixture
 
         result.ExitCode.Should().Be(1);
         result.Output.Should().BeEmpty();
-        result.Error.Should().Contain($"error SVA1001: The packages of v.1.0.0 ({release.Commit[..7]}) are not found: Shop 1.0.0 is in neither the global packages folder nor the NuGet sources of the repository (release). Give them with --baseline.");
+        result.Error.Should().Contain($"error SVA1001: The packages of v.1.0.0 ({release.Commit[..7]}) are not found: Shop 1.0.0 is in neither the global packages folder nor the NuGet sources of the repository (release). Give them with --baseline, or compare with the sources with --base sources.");
     }
 
     [Test]
@@ -125,17 +125,94 @@ public class GitFixture
     }
 
     [Test]
-    public async Task Run_When_TheBaseHasNoVersion_Then_ExitCodeShouldBeOneUnlessTheBaselineIsGiven()
+    public async Task Run_When_TheBaseHasNoVersion_Then_ThePackagesShouldBeComparedWithTheirSourcesUnlessTheBaselineIsGiven()
     {
         using var release = new Release();
 
-        var withoutBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD");
+        var withoutBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--check");
         var withBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--baseline", release.FeedPath);
+        var asRelease = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--base", "release");
 
-        withoutBaseline.ExitCode.Should().Be(1);
-        withoutBaseline.Error.Should().Contain("has no version in its name, so which packages consumers have is not known: give them with --baseline");
+        withoutBaseline.ExitCode.Should().Be(0, withoutBaseline.Error);
+        withoutBaseline.Output.Should().Be("none" + Environment.NewLine);
+        withoutBaseline.Error.Should().Contain($"Shop 1.0.1 against the sources of HEAD ({release.Commit[..7]}): no change that the comparison sees.")
+            .And.Contain("warning SVA1003: The base HEAD (").And.Contain("has no version in its name, so the versions of the packages are not checked.");
         withBaseline.ExitCode.Should().Be(0, withBaseline.Error);
         withBaseline.Output.Should().Be("none" + Environment.NewLine);
+        asRelease.ExitCode.Should().Be(1);
+        asRelease.Error.Should().Contain("has no version in its name, so which packages consumers have is not known");
+    }
+
+    [Test]
+    public async Task Run_When_AMemberWasRemovedSinceACommitWithoutARelease_Then_TheSourcesShouldTellThatItIsMajor()
+    {
+        using var release = new Release(publish: false);
+        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty).Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
+
+        var result = await release.RunAsync("1.0.1", "--since", "main");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain($"Shop 1.0.1 against the sources of main ({release.Commit[..7]}): major changes.")
+            .And.Contain("  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0) at Shop/Order.cs(7) before the change")
+            .And.Contain("  PA01 patch: The method 'Shop.Order.Send' changed, and the public API shows no difference for it. (Shop.dll, net10.0) at Shop/Order.cs(5)");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseHasNoVersionAndTheChangesAreMajor_Then_TheCheckShouldNotFail()
+    {
+        using var release = new Release(publish: false);
+        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
+
+        var result = await release.RunAsync("1.0.1", "--since", "main", "--check");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain("so the versions of the packages are not checked.").And.NotContain("SVA1002");
+    }
+
+    [Test]
+    public async Task Run_When_ThePackagesAreComparedWithTheirSources_Then_ANewPackageWithoutAssembliesShouldBeAFirstReleaseAndBuildFilesShouldSayHowTheSourcesAreCompiled()
+    {
+        using var release = new Release(publish: false);
+        release.Repository.Write("Shop.Templates/Shop.Templates.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        new SamplePackage("Shop.Templates", "1.0.1").WithFile("content/Order.cs.pp", "namespace $rootnamespace$;").Write(release.PackagesPath);
+        release.Repository.Write("eng/Versions.props", "<Project />");
+
+        var result = await release.RunAsync("1.0.1", "--since", "main");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Error.Should().Contain("Shop.Templates 1.0.1 has no package in the baseline, so it has no level: it is a first release.")
+            .And.Contain("The build file eng/Versions.props changed, which is in the directory of no project, so it is taken to be one that the shipped projects import, and Shop 1.0.1 is taken to be built with it: the sources at the base are compiled with the projects as they are now, so what it changes is not analyzed.");
+    }
+
+    [Test]
+    public async Task Run_When_TheSourcesOfAReleaseAreTheBase_Then_TheVersionShouldBeCheckedAgainstItsTag()
+    {
+        using var release = new Release(publish: false);
+        var resultPath = Path.Combine(release.Repository.Path, "artifacts", "versioning.json");
+        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
+
+        var result = await release.RunAsync("1.0.1", "--base", "sources", "--check", "--result", resultPath);
+
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Error.Should().Contain($"Shop 1.0.1 against the sources of v.1.0.0 ({release.Commit[..7]}): major changes; the version declares a patch change.")
+            .And.Contain("error SVA1002: The version 1.0.1 of Shop declares a patch change against 1.0.0, and its changes need a major change: raise the version to 2.0.");
+        using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        var package = document.RootElement.GetProperty("packages").EnumerateArray().Single();
+        package.GetProperty("base").GetString().Should().Be("sources");
+        package.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseIsGivenWithTheBaseline_Then_ExitCodeShouldBeOne()
+    {
+        using var release = new Release();
+
+        var result = await release.RunAsync("1.0.1", "--base", "sources", "--baseline", release.FeedPath);
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("The options '--base' and '--baseline' cannot be given together");
     }
 
     [Test]
@@ -163,16 +240,19 @@ public class GitFixture
     }
 
     [Test]
-    public async Task Run_When_TheBaseIsARevisionWithANumber_Then_ExitCodeShouldBeOne()
+    public async Task Run_When_TheBaseIsARevisionWithANumber_Then_ItShouldNotBeTakenForTheVersionOfARelease()
     {
         using var release = new Release();
         release.Repository.Write(OrderPath, Order.Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
         release.Repository.Commit("Changed Send");
 
-        var result = await release.RunAsync("1.0.1", "--since", "HEAD~1");
+        var asSources = await release.RunAsync("1.0.1", "--since", "HEAD~1");
+        var asRelease = await release.RunAsync("1.0.1", "--since", "HEAD~1", "--base", "release");
 
-        result.ExitCode.Should().Be(1);
-        result.Error.Should().Contain("The base HEAD~1 (").And.Contain("has no version in its name");
+        asSources.ExitCode.Should().Be(0, asSources.Error);
+        asSources.Error.Should().Contain("Shop 1.0.1 against the sources of HEAD~1 (");
+        asRelease.ExitCode.Should().Be(1);
+        asRelease.Error.Should().Contain("The base HEAD~1 (").And.Contain("has no version in its name");
     }
 
     [Test]

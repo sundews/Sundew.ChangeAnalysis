@@ -20,6 +20,17 @@ using Sundew.Base.Collections.Immutable;
 public sealed record PackageComparison(Package BasePackage, Package Package, ValueArray<PackageFinding> Findings, ValueArray<string> Notes)
 {
     /// <summary>
+    /// Gets a value indicating whether the base is the sources of the package as they were, and not a package: <see cref="Sources.SourceBaseComparer"/> compiles them,
+    /// and the base package is the package itself with the version of the base, so its frameworks, dependencies and files are not compared.
+    /// </summary>
+    public bool IsSourceBase { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the version of the base is known, so that <see cref="DeclaredLevel"/> means something: a source base whose name has no version has none.
+    /// </summary>
+    public bool IsBaseVersionKnown { get; init; } = true;
+
+    /// <summary>
     /// Gets the level of the differences, which is the highest level among them.
     /// It is <see cref="ChangeLevel.None"/> when nothing that the comparison sees differs: it does not see the bodies of members, which changes in source do.
     /// </summary>

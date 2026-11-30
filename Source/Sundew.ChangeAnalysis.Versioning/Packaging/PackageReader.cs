@@ -252,12 +252,12 @@ public static class PackageReader
                 continue;
             }
 
-            var information = symbols.TryGetValue(Path.ChangeExtension(entryPath, SymbolsExtension), out var symbolsContent)
-                ? DebugInformation.Read(new MemoryStream(symbolsContent))
-                : DebugInformation.ReadEmbedded(ImmutableArray.Create(content));
+            var hasSymbols = symbols.TryGetValue(Path.ChangeExtension(entryPath, SymbolsExtension), out var symbolsContent);
+            var information = hasSymbols ? DebugInformation.Read(new MemoryStream(symbolsContent!)) : DebugInformation.ReadEmbedded(ImmutableArray.Create(content));
             if (!information.Documents.IsEmpty)
             {
-                debugInformation.Add(new PackageDebugInformation(entryPath, framework, information));
+                var inputs = hasSymbols ? CompilationInputs.Read(new MemoryStream(symbolsContent!)) : CompilationInputs.ReadEmbedded(ImmutableArray.Create(content));
+                debugInformation.Add(new PackageDebugInformation(entryPath, framework, information) { CompilationInputs = inputs });
             }
         }
 

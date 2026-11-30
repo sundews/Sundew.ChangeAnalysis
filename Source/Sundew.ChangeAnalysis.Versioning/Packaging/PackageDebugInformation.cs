@@ -20,6 +20,11 @@ using Sundew.ChangeAnalysis.BuildOutput;
 public sealed record PackageDebugInformation(string AssemblyPath, NuGetFramework Framework, DebugInformation DebugInformation)
 {
     /// <summary>
+    /// Gets what the debug information records about how the compiler was run, with which the assembly can be compiled again from its sources.
+    /// </summary>
+    public CompilationInputs CompilationInputs { get; init; } = CompilationInputs.None;
+
+    /// <summary>
     /// Gets the name of the file of the assembly.
     /// </summary>
     public string FileName => System.IO.Path.GetFileName(this.AssemblyPath);

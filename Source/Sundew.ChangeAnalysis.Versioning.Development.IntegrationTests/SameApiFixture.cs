@@ -60,5 +60,6 @@ public class SameApiFixture
 
         result.FromSources.Should().BeEmpty();
         result.FromAssemblies.Should().BeEmpty();
+        result.FromChangeSet.Should().BeEmpty();
     }
 }

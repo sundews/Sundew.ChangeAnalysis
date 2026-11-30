@@ -309,7 +309,7 @@ public static class PackageComparer
     /// <summary>
     /// The findings in the order they were found, where the same finding for another framework adds the framework to the finding.
     /// </summary>
-    private sealed class FindingList
+    internal sealed class FindingList
     {
         private readonly List<(VersioningRule Rule, string Subject, string Message, string? Assembly, List<string> Frameworks)> findings = [];
         private readonly Dictionary<(string RuleId, string Subject, string Message, string? Assembly), int> indices = [];

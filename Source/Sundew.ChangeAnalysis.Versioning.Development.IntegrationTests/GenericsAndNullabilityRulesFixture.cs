@@ -99,5 +99,6 @@ public class GenericsAndNullabilityRulesFixture
 
         result.FromSources.Should().Equal(apiCase.Expected);
         result.FromAssemblies.Should().Equal(apiCase.FromAssemblies ?? apiCase.Expected);
+        result.FromChangeSet.Should().Equal(apiCase.Expected);
     }
 }

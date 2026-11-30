@@ -349,12 +349,19 @@ internal static class ApiSymbols
         {
             IMethodSymbol method when type.TypeKind == TypeKind.Delegate => method.MethodKind == MethodKind.DelegateInvoke,
             IMethodSymbol method => method.MethodKind is MethodKind.Ordinary or MethodKind.Constructor or MethodKind.UserDefinedOperator or MethodKind.Conversion,
-            IPropertySymbol property => property.ExplicitInterfaceImplementations.IsEmpty,
-            IEventSymbol @event => @event.ExplicitInterfaceImplementations.IsEmpty,
+            IPropertySymbol property => !IsExplicitImplementation(property, property.ExplicitInterfaceImplementations.Length),
+            IEventSymbol @event => !IsExplicitImplementation(@event, @event.ExplicitInterfaceImplementations.Length),
 
             // An enum has a field for its value besides the fields that are its members.
             IFieldSymbol field => type.TypeKind != TypeKind.Enum || field.IsConst,
             _ => false,
         };
+    }
+
+    private static bool IsExplicitImplementation(ISymbol member, int implementedMemberCount)
+    {
+        // An assembly records every implementation of a static abstract member of an interface as an override, also one that is public and has the name of the member,
+        // which is part of the API. An explicit implementation is private and has the name of its interface before its own.
+        return implementedMemberCount > 0 && (member.DeclaredAccessibility == Accessibility.Private || member.Name.Contains('.', StringComparison.Ordinal));
     }
 }

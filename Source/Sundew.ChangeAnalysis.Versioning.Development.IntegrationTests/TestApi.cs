@@ -12,8 +12,14 @@ using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
+using System.Text;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Text;
+using Sundew.ChangeAnalysis.BuildOutput;
+using Sundew.ChangeAnalysis.Changes;
+using Sundew.ChangeAnalysis.Versioning.Sources;
 
 /// <summary>
 /// Compiles sources that are kept in memory against the framework the tests run on, and compares the public API of two of them:
@@ -43,6 +49,9 @@ internal static class TestApi
 
     private static readonly CSharpCompilationOptions CompilationOptions = new(OutputKind.DynamicallyLinkedLibrary, nullableContextOptions: NullableContextOptions.Enable, allowUnsafe: true);
 
+    // The tests compile against the assemblies of the runtime they run on, so that is where the references of a debug information file are found.
+    private static readonly Lazy<ReferenceResolver> RuntimeReferences = new(() => new ReferenceResolver(((string)AppContext.GetData(TrustedPlatformAssemblies)!).Split(Path.PathSeparator).Select(x => Path.GetDirectoryName(x)!).Distinct(StringComparer.OrdinalIgnoreCase)));
+
     /// <summary>
     /// Gets the references to the assemblies of the framework the tests run on.
     /// </summary>
@@ -50,18 +59,58 @@ internal static class TestApi
         ((string)AppContext.GetData(TrustedPlatformAssemblies)!).Split(Path.PathSeparator).Select(x => (MetadataReference)MetadataReference.CreateFromFile(x)).ToImmutableArray();
 
     /// <summary>
-    /// Compares the two sources of a case as compilations and as assemblies.
+    /// Compares the two sources of a case as compilations, as assemblies, and through a change set: the assembly of the source after the change is built with its debug information,
+    /// and the sources before and after are compiled again from what the debug information records, with the change undone for the base, as a source base does.
     /// </summary>
     /// <param name="apiCase">The case.</param>
     /// <param name="options">The options of the comparison, or <c>null</c> for the default options.</param>
-    /// <returns>The findings of both comparisons, each as the id of its rule and the id of its symbol.</returns>
-    public static (IReadOnlyList<string> FromSources, IReadOnlyList<string> FromAssemblies) Compare(ApiCase apiCase, ApiComparisonOptions? options = null)
+    /// <returns>The findings of the three comparisons, each as the id of its rule and the id of its symbol.</returns>
+    public static (IReadOnlyList<string> FromSources, IReadOnlyList<string> FromAssemblies, IReadOnlyList<string> FromChangeSet) Compare(ApiCase apiCase, ApiComparisonOptions? options = null)
     {
         var baseCompilation = Compile(apiCase.Before);
         var compilation = Compile(apiCase.After);
         return (
             Format(ApiComparer.Compare(baseCompilation.Assembly, compilation.Assembly, options)),
-            Format(ApiComparer.Compare(Load(Emit(baseCompilation)), Load(Emit(compilation)), options)));
+            Format(ApiComparer.Compare(Load(Emit(baseCompilation)), Load(Emit(compilation)), options)),
+            CompareThroughChangeSet(apiCase, options));
+    }
+
+    /// <summary>
+    /// Compares the two sources of a case through a change set, as a source base compares a build with the sources at its base.
+    /// </summary>
+    /// <param name="apiCase">The case.</param>
+    /// <param name="options">The options of the comparison, or <c>null</c> for the default options.</param>
+    /// <returns>The findings, each as the id of its rule and the id of its symbol.</returns>
+    public static IReadOnlyList<string> CompareThroughChangeSet(ApiCase apiCase, ApiComparisonOptions? options = null)
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "sca-changeset-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var paths = new[] { apiCase.After, CommonSource }.Select((source, index) =>
+            {
+                var path = Path.Combine(directory, $"{AssemblyName}{index}.cs");
+                File.WriteAllText(path, source.ReplaceLineEndings(), Encoding.UTF8);
+                return path;
+            }).ToList();
+            var syntaxTrees = paths.Select(x => CSharpSyntaxTree.ParseText(SourceText.From(File.ReadAllText(x), Encoding.UTF8), ParseOptions, x));
+            var compilation = CSharpCompilation.Create(AssemblyName, syntaxTrees, FrameworkReferences, CompilationOptions);
+            using var assemblyStream = new MemoryStream();
+            using var symbolsStream = new MemoryStream();
+            var result = compilation.Emit(assemblyStream, symbolsStream, options: new EmitOptions(debugInformationFormat: DebugInformationFormat.PortablePdb));
+            if (!result.Success)
+            {
+                throw new InvalidOperationException($"The assembly could not be built:{Environment.NewLine}{string.Join(Environment.NewLine, result.Diagnostics)}");
+            }
+
+            symbolsStream.Position = 0;
+            var inputs = CompilationInputs.Read(symbolsStream);
+            var compilations = SourceBaseComparer.Compile(AssemblyName, inputs, new ChangeSet(new ModifiedFile(paths[0], apiCase.Before.ReplaceLineEndings())), RuntimeReferences.Value);
+            return Format(ApiComparer.Compare(compilations.Base.Assembly, compilations.Current.Assembly, options));
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
     }
 
     /// <summary>

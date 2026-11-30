@@ -21,4 +21,10 @@ public sealed record SourceComparisonOptions(string RepositoryPath)
     /// or <c>null</c> for the repository written as <c>/_/</c>, which is what a build on a build server writes.
     /// </summary>
     public IReadOnlyList<SourceRoot>? SourceRoots { get; init; }
+
+    /// <summary>
+    /// Gets a value indicating whether the packages are compared with packages of the base, which show what a project file changes in their frameworks, dependencies and files.
+    /// It is <c>false</c> when they are compared with their sources at the base, see <see cref="SourceBaseComparer"/>.
+    /// </summary>
+    public bool ComparesPackages { get; init; } = true;
 }

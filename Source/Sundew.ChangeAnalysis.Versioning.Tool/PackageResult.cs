@@ -19,8 +19,9 @@ internal sealed record PackageResult(PackageComparison Comparison, ChangeLevel R
 {
     /// <summary>
     /// Gets a value indicating whether the version of the package declares at least the level that its changes need.
+    /// A version that has no known base version to declare a level against is not checked, and counts as high enough.
     /// </summary>
-    public bool IsVersionHighEnough => this.Comparison.DeclaredLevel >= this.RequiredLevel;
+    public bool IsVersionHighEnough => !this.Comparison.IsBaseVersionKnown || this.Comparison.DeclaredLevel >= this.RequiredLevel;
 
     /// <summary>
     /// Gets the lowest version that declares the level that the changes need, as major and minor version for a new major or minor version, the way a project sets it.

@@ -78,12 +78,13 @@ internal static class ResultWriter
         writer.WriteStartObject();
         writer.WriteString("id", comparison.Package.Id);
         writer.WriteString("version", comparison.Package.Version.ToNormalizedString());
-        writer.WriteString("baseVersion", comparison.BasePackage.Version.ToNormalizedString());
+        writer.WriteString("base", comparison.IsSourceBase ? "sources" : "package");
+        writer.WriteString("baseVersion", comparison.IsBaseVersionKnown ? comparison.BasePackage.Version.ToNormalizedString() : null);
         writer.WriteString("commit", comparison.Package.RepositoryCommit);
         writer.WriteString("baseCommit", comparison.BasePackage.RepositoryCommit);
         writer.WriteString("level", Format(comparison.Level));
         writer.WriteString("requiredLevel", Format(result.RequiredLevel));
-        writer.WriteString("declaredLevel", Format(comparison.DeclaredLevel));
+        writer.WriteString("declaredLevel", comparison.IsBaseVersionKnown ? Format(comparison.DeclaredLevel) : null);
         writer.WriteBoolean("isVersionHighEnough", result.IsVersionHighEnough);
         writer.WriteStartArray("otherContracts");
         foreach (var otherContract in Enum.GetValues<OtherContracts>().Where(x => x != OtherContracts.None && comparison.OtherContracts.HasFlag(x)))

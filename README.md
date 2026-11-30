@@ -359,6 +359,7 @@ sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--base
 | `--since` | What the changes are relative to, for the change source named before the `#`. Default: `tag:v.*`, the last release. `git`, the default source, takes `tag:<pattern>`, the latest tag that matches on the history of the checked out commit and is not a prerelease; `commit:<revision>`, that commit; or a revision, where its history and that of the checked out commit part. The version in the name of a tag, from its first number that is followed by a dot, such as `17.0.0` in `v.17.0.0` or `1.0.0` in `Http2-v1.0.0`, is that of the release. A revision such as `HEAD~1` names no release. |
 | `--repository` | A path inside the repository that the packages were built from, also through a symbolic link. Default: the current directory. |
 | `--baseline` | The packages that consumers have, in the same forms as `--packages`. Default: the packages of the version of the tag, see [Where the release comes from](#where-the-release-comes-from). Without `--since`, only the packages are compared and git plays no part. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. |
+| `--base` | What the packages are compared with when `--baseline` is not given: `release`, the packages of the version in the name of the base, or `sources`, the sources as they were at the base, see [Without a release](#without-a-release-the-source-base). Default: `release` when the name of the base has a version, `sources` otherwise. |
 | `--plugins` | Plugin assemblies, or directories whose assemblies are read, separated by `;`, for another change source than git, as for [`sia`](#plugins). |
 | `--check` | Fails when the version of a package is too low for its changes, see [The check](#the-check). |
 | `--below-one` | What a version below 1.0 needs: `shifted`, the default, one level less, so that a major change needs a new minor version; `strict`, the same as from 1.0. |
@@ -380,6 +381,7 @@ Versioning: the changes are major, from 1 package compared with the baseline.
 
 A package without a package in the baseline is a first release: it has no level, and when no package has a baseline, nothing is written to the standard output.
 The exit code is 0 when the comparison ran, 1 with an error (SVA1001) when it could not run or its result could not be written, such as for a path that does not exist, a NuGet.Config file that is not valid, or a release whose packages are not found, and 2 when `--check` found a version that is too low.
+Against the sources of a base whose name has no version, as for a pull request, a package has no declared level, and `--check` does not check it.
 
 ### Where the release comes from
 The base of the changes is the latest release tag, `v.` and the version by default, so a repository that is released needs no option. The version in its name says which packages consumers have,
@@ -388,6 +390,25 @@ A package that the release did not have is told by its projects having been adde
 A package that no source has any version of, and whose project was not there at the release, such as one without assemblies, is taken to be new as well, and a warning says so.
 Any other package that is not found is an error, so that a release that cannot be compared does not pass the check.
 A build on a build server that fetches only the latest commit has no tags: `actions/checkout` needs `fetch-depth: 0`.
+
+### Without a release: the source base
+A pull request, uncommitted work or a repository before its first release has no packages to compare with, such as for `--since origin/main`. Then the packages are compared with their own sources as they were at the base.
+The debug information of each assembly records how the compiler was run: its source files, the text of what generators added, its options, and the assemblies it was compiled against, each by the id of its module.
+The sources are compiled twice with those options and references, as they are and with the changes undone, and the public APIs of the two compilations are compared with the same rules as packages are:
+```
+sva --packages artifacts --since origin/main
+```
+```
+The changes since origin/main (5c1d2e7): 2 changed files.
+Shop 1.5.0 against the sources of origin/main (5c1d2e7): major changes.
+  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0) at Source/Shop/Order.cs(31) before the change
+```
+The assemblies that were compiled against are found by the ids of their modules in the reference packs of the .NET installation and in the packages and projects that the restore of each project resolved, as its `obj/project.assets.json` lists them, so the comparison runs where the packages were built.
+An assembly whose sources did not change is not compiled. `--base sources` compares with the sources of a release as well, whose version is then in the name of its tag; without a version, `--check` has nothing to check against and says so.
+What a source base does not see:
+* **Frameworks, dependencies and packed files**, which only the packages have.
+* **Code that generators wrote** is that of the current build on both sides, so a change that only shows in it, such as one of the generator itself, is not seen, and a warning says so when a project or build file changed.
+* **The name and the strong name of an assembly**, which the debug information does not record.
 
 ### The changes of the sources
 The debug information of an assembly names the source files it was compiled from, and `dotnet pack` puts it in a symbol package beside each package when `IncludeSymbols` and `SymbolPackageFormat` `snupkg` are set, or it is embedded with `DebugType` `embedded`.
@@ -449,6 +470,7 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
     {
       "id": "Shop",
       "version": "2.0.0",
+      "base": "package",
       "baseVersion": "1.4.0",
       "commit": "4f1c2e9a7b",
       "baseCommit": "9d0e8b1c2a",
@@ -469,14 +491,15 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
   "packagesWithoutBaseline": [],
   "baselinePackagesNotFound": [],
   "unshippedFiles": [ "Source/Shop.Tests/OrderFixture.cs" ],
-  "unanalyzedFiles": []
+  "unanalyzedFiles": [],
+  "notes": []
 }
 ```
 
-* `base`: the base of the changes of the sources, such as the tag of the release, when they were compared.
+* `base`: the base of the changes of the sources, such as the tag of the release, when they were compared. For a package, `package` when it was compared with a package, and `sources` when it was compared with its sources at the base, whose `baseVersion` and `declaredLevel` are `null` when the name of the base has no version.
 * `subject`: the documentation comment id of a symbol, the name of a declaration, or the framework, assembly, dependency, file or metadata element that a finding is about.
 * `location`: the file and the line of a finding, relative to the root of the repository; `isBeforeChange` when the line is one of the file before the change, as for what was removed. The line is 0 for a file as a whole.
-* `notes`: what could not be compared, such as an assembly that could not be read or a project file that changed.
+* `notes`: what could not be compared, such as an assembly that could not be read or a project file that changed; at the end, what the comparison of the sources could not look at for the repository as a whole, such as a build file that several projects share.
 * `packagesWithoutBaseline` and `baselinePackagesNotFound`: the packages that could not be paired.
 * `unshippedFiles` and `unanalyzedFiles`: the changed files that no package ships, and those in the directories of shipped projects whose effect is not analyzed.
 

@@ -42,6 +42,14 @@ public class MemberRulesFixture
             "MA18 M:IStore.Save",
             "MI03 T:ISaver"),
         new("PublicMethodBecomesExplicitInterfaceImplementation", "public class Store : IDisposable { public void Dispose() { } }", "public class Store : IDisposable { void IDisposable.Dispose() { } }", "MA18 M:Store.Dispose"),
+        new("PublicPropertyBecomesExplicitInterfaceImplementation", "public interface ICounted { int Count { get; } } public class Order : ICounted { public int Count => 0; }", "public interface ICounted { int Count { get; } } public class Order : ICounted { int ICounted.Count => 0; }", "MA18 P:Order.Count"),
+        new(
+            "PublicImplementationsOfStaticAbstractMembersAreRemoved",
+            "public interface ICounted { static abstract int Count { get; } static abstract void Reset(); } public class Order : ICounted { public static int Count => 0; public static void Reset() { } }",
+            "public interface ICounted { static abstract int Count { get; } static abstract void Reset(); } public class Order { }",
+            "MA11 T:Order",
+            "MA18 M:Order.Reset",
+            "MA18 P:Order.Count"),
         new("MemberOfTypeThatIsNotPublicIsRemoved", "internal class Order { public void Send() { } }", "internal class Order { }"),
         new("MemberBecomesInternal", "public class Order { public void Send() { } }", "public class Order { internal void Send() { } }", "MA19 M:Order.Send"),
         new("MemberBecomesProtected", "public class Order { public void Send() { } }", "public class Order { protected void Send() { } }", "MA19 M:Order.Send"),
@@ -149,5 +157,6 @@ public class MemberRulesFixture
 
         result.FromSources.Should().Equal(apiCase.Expected);
         result.FromAssemblies.Should().Equal(apiCase.FromAssemblies ?? apiCase.Expected);
+        result.FromChangeSet.Should().Equal(apiCase.Expected);
     }
 }
