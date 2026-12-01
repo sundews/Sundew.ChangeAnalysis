@@ -20,6 +20,6 @@
     <PackageVersion Include="Sundew.Base.Primitives" Version="18.0.0" />
     <PackageVersion Include="Sundew.DiscriminatedUnions" Version="7.0.0" />
     <PackageVersion Include="Sundew.Packaging.Publish" Version="10.0.17" />
-    <PackageVersion Include="TUnit" Version="1.85.0" />
+    <PackageVersion Include="TUnit" Version="1.90.1" />
   </ItemGroup>
 </Project>
