@@ -25,15 +25,13 @@ using Sundew.ChangeAnalysis.Versioning.Sources;
 /// <summary>
 /// Tells whether the changes since the last release are major, minor or patch changes, and checks the versions of the packages against them:
 /// the packages of the build are compared with those of the release, and the changes of the sources since the release tell what changed without changing the API.
-/// The level goes to the standard output on its own, and everything else to the standard error, so that the output can be used as it is.
+/// The bump that the version needs goes to the standard output on its own, and everything else to the standard error, so that the output can be used as it is, such as by a tool that computes the version.
 /// </summary>
 internal static class Program
 {
     private const int Succeeded = 0;
     private const int Failed = 1;
-    private const int VersionTooLow = 2;
     private const string ErrorCode = "SVA1001";
-    private const string VersionErrorCode = "SVA1002";
     private const string WarningCode = "SVA1003";
     private const string SymbolsPackageExtension = ".snupkg";
     private const int MaximumFilesInMessage = 5;
@@ -47,7 +45,7 @@ internal static class Program
     /// Runs the tool.
     /// </summary>
     /// <param name="args">The command line arguments, see <see cref="ToolArguments.Usage"/>.</param>
-    /// <returns>Zero when the comparison ran, one when it could not run, and two when <c>--check</c> found a version that is too low.</returns>
+    /// <returns>Zero when the comparison ran, and one when it could not run.</returns>
     public static async Task<int> Main(string[] args)
     {
         using var cancellationTokenSource = new CancellationTokenSource();
@@ -163,11 +161,6 @@ internal static class Program
 
             if (isSourceBase)
             {
-                if (foundVersion == null && arguments.Check)
-                {
-                    Diagnostics.WriteWarning(WarningCode, $"The base {Describe(changeBase)} of the changes has no version in its name, so the versions of the packages are not checked.");
-                }
-
                 // A package whose projects were added since is a first release, and so is one with nothing to compile whose project was not there at the base, such as a tool.
                 var sourceBaseOptions = new SourceBaseOptions(rootDirectory) { BaseVersion = foundVersion, BaseCommit = changeBase?.Id };
                 return Finish(
@@ -271,10 +264,11 @@ internal static class Program
 
         Report(results, withoutBaseline, notFound, sourceContext);
 
-        // Without a baseline there is no level, and nothing is written. The level is written before the result file, which can fail.
+        // The bump is the highest that the packages need, since the packages of a repository share their version. Without a baseline there is none, and nothing is written.
+        // The bump is written before the result file, which can fail.
         if (results.Count > 0)
         {
-            Console.Out.WriteLine(Format(results.Max(x => x.Comparison.Level)));
+            Console.Out.WriteLine(Format(results.Max(x => x.RequiredLevel)));
         }
 
         if (arguments.ResultFilePath != null)
@@ -292,21 +286,7 @@ internal static class Program
             }
         }
 
-        if (!arguments.Check)
-        {
-            return Succeeded;
-        }
-
-        var tooLow = results.Where(x => !x.IsVersionHighEnough).ToList();
-        foreach (var result in tooLow)
-        {
-            var comparison = result.Comparison;
-            Diagnostics.WriteError(
-                VersionErrorCode,
-                $"The version {comparison.Package.Version.ToNormalizedString()} of {comparison.Package.Id} declares {DescribeDeclared(comparison.DeclaredLevel)} against {comparison.BasePackage.Version.ToNormalizedString()}, and its changes need {DescribeDeclared(result.RequiredLevel)}: raise the version to {result.SuggestedVersion}.");
-        }
-
-        return tooLow.Count > 0 ? VersionTooLow : Succeeded;
+        return Succeeded;
     }
 
     private static void Report(List<PackageResult> results, List<Package> withoutBaseline, List<Package> notFound, SourceContext? sourceContext)
@@ -319,10 +299,9 @@ internal static class Program
         foreach (var result in results)
         {
             var comparison = result.Comparison;
-            var belowOne = result.RequiredLevel != comparison.Level ? $", which needs {DescribeDeclared(result.RequiredLevel)} below 1.0" : string.Empty;
+            var belowOne = result.RequiredLevel != comparison.Level ? $", which need {DescribeBump(result.RequiredLevel)} below 1.0" : string.Empty;
             var against = comparison.IsSourceBase ? $"the sources of {Describe(sourceContext?.Base)}" : comparison.BasePackage.Version.ToNormalizedString();
-            var declared = comparison.IsBaseVersionKnown ? $"; the version declares {DescribeDeclared(comparison.DeclaredLevel)}" : string.Empty;
-            Console.Error.WriteLine($"{comparison.Package} against {against}: {DescribeLevel(comparison.Level)}{belowOne}{declared}.");
+            Console.Error.WriteLine($"{comparison.Package} against {against}: {DescribeLevel(comparison.Level)}{belowOne}.");
             foreach (var finding in comparison.Findings)
             {
                 var where = new[] { finding.Assembly ?? string.Empty, string.Join(", ", finding.Frameworks) }.Where(x => x.Length > 0).ToArray();
@@ -382,7 +361,7 @@ internal static class Program
 
         if (results.Count > 0)
         {
-            Console.Error.WriteLine($"Versioning: the changes are {Format(results.Max(x => x.Comparison.Level))}, from {results.Count} {(results.Count == 1 ? "package" : "packages")} compared with the baseline.");
+            Console.Error.WriteLine($"Versioning: the changes are {Format(results.Max(x => x.Comparison.Level))} and need {DescribeBump(results.Max(x => x.RequiredLevel))}, from {results.Count} {(results.Count == 1 ? "package" : "packages")} compared with the baseline.");
         }
     }
 
@@ -533,9 +512,9 @@ internal static class Program
         return level == ChangeLevel.None ? "no change that the comparison sees" : $"{Format(level)} changes";
     }
 
-    private static string DescribeDeclared(ChangeLevel level)
+    private static string DescribeBump(ChangeLevel level)
     {
-        return level == ChangeLevel.None ? "no change" : $"a {Format(level)} change";
+        return level == ChangeLevel.None ? "no bump" : $"a {Format(level)} bump";
     }
 
     private static int Fail(string message)

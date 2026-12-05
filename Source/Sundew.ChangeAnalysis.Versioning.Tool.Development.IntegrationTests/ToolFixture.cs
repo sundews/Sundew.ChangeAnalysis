@@ -34,54 +34,50 @@ public class ToolFixture
 
         result.ExitCode.Should().Be(0);
         result.Output.Should().Be("major" + Environment.NewLine);
-        result.Error.Should().Contain("Shop 2.0.0 against 1.0.0: major changes; the version declares a major change.")
+        result.Error.Should().Contain("Shop 2.0.0 against 1.0.0: major changes.")
             .And.Contain("  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0)")
-            .And.Contain("Versioning: the changes are major, from 1 package compared with the baseline.");
+            .And.Contain("Versioning: the changes are major and need a major bump, from 1 package compared with the baseline.");
     }
 
     [Test]
-    public async Task Run_When_CheckFindsAVersionThatIsTooLow_Then_ExitCodeShouldBeTwoWithTheVersionToRaiseTo()
+    public async Task Run_When_TheVersionOfThePackageIsTooLowForItsChanges_Then_TheBumpShouldStillBeTheOneThatTheChangesNeed()
     {
         using var directory = new TemporaryDirectory();
 
-        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "1.1.0").WithAssembly("net10.0", OrderWithoutCancel), "--check");
-
-        result.ExitCode.Should().Be(2);
-        result.Output.Should().Be("major" + Environment.NewLine);
-        result.Error.Should().Contain("Sundew.ChangeAnalysis.Versioning : error SVA1002: The version 1.1.0 of Shop declares a minor change against 1.0.0, and its changes need a major change: raise the version to 2.0.");
-    }
-
-    [Test]
-    public async Task Run_When_CheckFindsTheVersionHighEnough_Then_ExitCodeShouldBeZero()
-    {
-        using var directory = new TemporaryDirectory();
-
-        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", OrderWithoutCancel), new SamplePackage("Shop", "1.1.0").WithAssembly("net10.0", Order), "--check");
+        // The versions of the packages play no part: the tool tells the bump, and what sets the version applies it.
+        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", OrderWithoutCancel));
 
         result.ExitCode.Should().Be(0);
-        result.Output.Should().Be("minor" + Environment.NewLine);
+        result.Output.Should().Be("major" + Environment.NewLine);
         result.Error.Should().NotContain("error");
     }
 
     [Test]
-    [Arguments(null, 0)]
-    [Arguments("strict", 2)]
-    public async Task Run_When_VersionIsBelowOne_Then_MajorChangeShouldNeedAMinorVersionUnlessStrict(string? belowOne, int expectedExitCode)
+    public async Task Run_When_CheckIsGiven_Then_TheOptionShouldNotBeKnown()
     {
         using var directory = new TemporaryDirectory();
-        string[] arguments = belowOne == null ? ["--check"] : ["--check", "--below-one", belowOne];
+
+        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", Order), "--check");
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("The option '--check' is not known.");
+    }
+
+    [Test]
+    [Arguments(null, "minor")]
+    [Arguments("strict", "major")]
+    public async Task Run_When_VersionIsBelowOne_Then_MajorChangeShouldNeedAMinorBumpUnlessStrict(string? belowOne, string expectedBump)
+    {
+        using var directory = new TemporaryDirectory();
+        string[] arguments = belowOne == null ? [] : ["--below-one", belowOne];
 
         var result = await RunAsync(directory, new SamplePackage("Shop", "0.1.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "0.2.0").WithAssembly("net10.0", OrderWithoutCancel), arguments);
 
-        result.ExitCode.Should().Be(expectedExitCode);
-        result.Output.Should().Be("major" + Environment.NewLine);
+        result.ExitCode.Should().Be(0);
+        result.Output.Should().Be(expectedBump + Environment.NewLine);
         if (belowOne == null)
         {
-            result.Error.Should().Contain("Shop 0.2.0 against 0.1.0: major changes, which needs a minor change below 1.0; the version declares a minor change.");
-        }
-        else
-        {
-            result.Error.Should().Contain("raise the version to 1.0.");
+            result.Error.Should().Contain("Shop 0.2.0 against 0.1.0: major changes, which need a minor bump below 1.0.");
         }
     }
 
@@ -97,16 +93,16 @@ public class ToolFixture
         using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
         var root = document.RootElement;
         root.GetProperty("level").GetString().Should().Be("major");
-        root.GetProperty("check").GetBoolean().Should().BeFalse();
+        root.GetProperty("bump").GetString().Should().Be("major");
+        root.TryGetProperty("check", out _).Should().BeFalse();
         root.GetProperty("versionsBelowOne").GetString().Should().Be("shifted");
         var package = root.GetProperty("packages").EnumerateArray().Single();
         package.GetProperty("id").GetString().Should().Be("Shop");
         package.GetProperty("version").GetString().Should().Be("2.0.0");
         package.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
         package.GetProperty("commit").GetString().Should().Be("0123456789abcdef");
-        package.GetProperty("declaredLevel").GetString().Should().Be("major");
-        package.GetProperty("requiredLevel").GetString().Should().Be("major");
-        package.GetProperty("isVersionHighEnough").GetBoolean().Should().BeTrue();
+        package.GetProperty("bump").GetString().Should().Be("major");
+        package.TryGetProperty("declaredLevel", out _).Should().BeFalse();
         var finding = package.GetProperty("findings").EnumerateArray().Single();
         finding.GetProperty("rule").GetString().Should().Be("MA18");
         finding.GetProperty("level").GetString().Should().Be("major");
@@ -134,12 +130,12 @@ public class ToolFixture
         new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money2.GetAssembly("net10.0")]).WithDependency("net10.0", "Money", "2.0.0").Write(packages);
         new SamplePackage("Extras", "1.0.0").WithAssembly("net10.0", Amount).Write(packages);
 
-        var result = await ToolRunner.RunAsync(directory.Create("global"), "--packages", packages, "--baseline", baseline, "--check");
+        var result = await ToolRunner.RunAsync(directory.Create("global"), "--packages", packages, "--baseline", baseline);
 
         result.ExitCode.Should().Be(0);
         result.Output.Should().Be("major" + Environment.NewLine);
-        result.Error.Should().Contain("Money 2.0.0 against 1.0.0: major changes; the version declares a major change.")
-            .And.Contain("Shop 2.0.0 against 1.0.0: major changes; the version declares a major change.")
+        result.Error.Should().Contain("Money 2.0.0 against 1.0.0: major changes.")
+            .And.Contain("Shop 2.0.0 against 1.0.0: major changes.")
             .And.Contain("  MA04 major: The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version whose public API has major changes, and its types are in the public API. (net10.0)")
             .And.Contain("Extras 1.0.0 has no package in the baseline, so it has no level: it is a first release.")
             .And.Contain("Legacy 1.0.0 of the baseline is not among the packages, so it is not compared.")
@@ -151,7 +147,7 @@ public class ToolFixture
     {
         using var directory = new TemporaryDirectory();
 
-        var result = await RunAsync(directory, new SamplePackage("Legacy", "1.0.0").WithAssembly("net10.0", Amount), new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), "--check");
+        var result = await RunAsync(directory, new SamplePackage("Legacy", "1.0.0").WithAssembly("net10.0", Amount), new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order));
 
         result.ExitCode.Should().Be(0);
         result.Output.Should().BeEmpty();

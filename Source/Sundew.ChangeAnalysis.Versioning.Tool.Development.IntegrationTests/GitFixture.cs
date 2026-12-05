@@ -36,7 +36,7 @@ public class GitFixture
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("none" + Environment.NewLine);
         result.Error.Should().Contain($"The changes since v.1.0.0 ({release.Commit[..7]}): 1 changed file.")
-            .And.Contain("Shop 1.0.1 against 1.0.0: no change that the comparison sees; the version declares a patch change.")
+            .And.Contain("Shop 1.0.1 against 1.0.0: no change that the comparison sees.")
             .And.Contain("  NO01 none: Only whitespace, comments, or code that the preprocessor symbols of the build leave out changed. (Shop.dll, net10.0) at Shop/Order.cs");
     }
 
@@ -46,7 +46,7 @@ public class GitFixture
         using var release = new Release();
         release.Repository.Write(OrderPath, Order.Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
 
-        var result = await release.RunAsync("1.0.1", "--check");
+        var result = await release.RunAsync("1.0.1");
 
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("patch" + Environment.NewLine);
@@ -60,12 +60,11 @@ public class GitFixture
         release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
         release.Repository.Commit("Removed Cancel");
 
-        var result = await release.RunAsync("1.0.1", "--check");
+        var result = await release.RunAsync("1.0.1");
 
-        result.ExitCode.Should().Be(2, result.Error);
+        result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("major" + Environment.NewLine);
         result.Error.Should().Contain("  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0) at Shop/Order.cs(7) before the change")
-            .And.Contain("error SVA1002: The version 1.0.1 of Shop declares a patch change against 1.0.0, and its changes need a major change: raise the version to 2.0.")
             .And.NotContain("PA02");
     }
 
@@ -129,14 +128,13 @@ public class GitFixture
     {
         using var release = new Release();
 
-        var withoutBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--check");
+        var withoutBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD");
         var withBaseline = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--baseline", release.FeedPath);
         var asRelease = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--base", "release");
 
         withoutBaseline.ExitCode.Should().Be(0, withoutBaseline.Error);
         withoutBaseline.Output.Should().Be("none" + Environment.NewLine);
-        withoutBaseline.Error.Should().Contain($"Shop 1.0.1 against the sources of HEAD ({release.Commit[..7]}): no change that the comparison sees.")
-            .And.Contain("warning SVA1003: The base HEAD (").And.Contain("has no version in its name, so the versions of the packages are not checked.");
+        withoutBaseline.Error.Should().Contain($"Shop 1.0.1 against the sources of HEAD ({release.Commit[..7]}): no change that the comparison sees.");
         withBaseline.ExitCode.Should().Be(0, withBaseline.Error);
         withBaseline.Output.Should().Be("none" + Environment.NewLine);
         asRelease.ExitCode.Should().Be(1);
@@ -159,19 +157,6 @@ public class GitFixture
     }
 
     [Test]
-    public async Task Run_When_TheBaseHasNoVersionAndTheChangesAreMajor_Then_TheCheckShouldNotFail()
-    {
-        using var release = new Release(publish: false);
-        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
-
-        var result = await release.RunAsync("1.0.1", "--since", "main", "--check");
-
-        result.ExitCode.Should().Be(0, result.Error);
-        result.Output.Should().Be("major" + Environment.NewLine);
-        result.Error.Should().Contain("so the versions of the packages are not checked.").And.NotContain("SVA1002");
-    }
-
-    [Test]
     public async Task Run_When_ThePackagesAreComparedWithTheirSources_Then_ANewPackageWithoutAssembliesShouldBeAFirstReleaseAndBuildFilesShouldSayHowTheSourcesAreCompiled()
     {
         using var release = new Release(publish: false);
@@ -187,18 +172,19 @@ public class GitFixture
     }
 
     [Test]
-    public async Task Run_When_TheSourcesOfAReleaseAreTheBase_Then_TheVersionShouldBeCheckedAgainstItsTag()
+    public async Task Run_When_TheSourcesOfAReleaseAreTheBase_Then_TheBumpShouldBeTheOneThatTheChangesNeed()
     {
         using var release = new Release(publish: false);
         var resultPath = Path.Combine(release.Repository.Path, "artifacts", "versioning.json");
         release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
 
-        var result = await release.RunAsync("1.0.1", "--base", "sources", "--check", "--result", resultPath);
+        var result = await release.RunAsync("1.0.1", "--base", "sources", "--result", resultPath);
 
-        result.ExitCode.Should().Be(2, result.Error);
-        result.Error.Should().Contain($"Shop 1.0.1 against the sources of v.1.0.0 ({release.Commit[..7]}): major changes; the version declares a patch change.")
-            .And.Contain("error SVA1002: The version 1.0.1 of Shop declares a patch change against 1.0.0, and its changes need a major change: raise the version to 2.0.");
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain($"Shop 1.0.1 against the sources of v.1.0.0 ({release.Commit[..7]}): major changes.");
         using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        document.RootElement.GetProperty("bump").GetString().Should().Be("major");
         var package = document.RootElement.GetProperty("packages").EnumerateArray().Single();
         package.GetProperty("base").GetString().Should().Be("sources");
         package.GetProperty("baseVersion").GetString().Should().Be("1.0.0");

@@ -11,35 +11,12 @@ using System.Collections.Generic;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 
 /// <summary>
-/// The comparison of a package with its baseline, and the check of its version.
+/// The comparison of a package with its baseline, and the bump of the version that its changes need.
 /// </summary>
 /// <param name="Comparison">The comparison.</param>
-/// <param name="RequiredLevel">The level that the version of the package must declare.</param>
+/// <param name="RequiredLevel">The bump of the version that the changes need, which is one level less than their level below 1.0 unless versions below 1.0 are strict.</param>
 internal sealed record PackageResult(PackageComparison Comparison, ChangeLevel RequiredLevel)
 {
-    /// <summary>
-    /// Gets a value indicating whether the version of the package declares at least the level that its changes need.
-    /// A version that has no known base version to declare a level against is not checked, and counts as high enough.
-    /// </summary>
-    public bool IsVersionHighEnough => !this.Comparison.IsBaseVersionKnown || this.Comparison.DeclaredLevel >= this.RequiredLevel;
-
-    /// <summary>
-    /// Gets the lowest version that declares the level that the changes need, as major and minor version for a new major or minor version, the way a project sets it.
-    /// </summary>
-    public string SuggestedVersion
-    {
-        get
-        {
-            var baseVersion = this.Comparison.BasePackage.Version;
-            return this.RequiredLevel switch
-            {
-                ChangeLevel.Major => $"{baseVersion.Major + 1}.0",
-                ChangeLevel.Minor => $"{baseVersion.Major}.{baseVersion.Minor + 1}",
-                _ => $"{baseVersion.Major}.{baseVersion.Minor}.{baseVersion.Patch + 1}",
-            };
-        }
-    }
-
     /// <summary>
     /// Describes the contracts of the package besides its API, which the comparison does not see.
     /// </summary>

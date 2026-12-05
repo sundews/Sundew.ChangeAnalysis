@@ -23,7 +23,6 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <param name="Since">What the changes of the sources are relative to, as it was given, or <c>null</c> when it was not given.</param>
 /// <param name="RepositoryPath">A path inside the repository that the packages were built from.</param>
 /// <param name="PluginPaths">The paths of the plugin assemblies and of the directories whose assemblies are plugins.</param>
-/// <param name="Check">Whether the tool fails when the version of a package is too low for its changes.</param>
 /// <param name="VersionsBelowOne">What a version below 1.0 needs.</param>
 /// <param name="ResultFilePath">The path of the file the result is written to, or <c>null</c> to write no file.</param>
 /// <param name="Base">What the packages are compared with when no baseline is given, or <c>null</c> for the packages of the release when the base of the changes has a version in its name, and its sources otherwise.</param>
@@ -33,7 +32,6 @@ internal sealed record ToolArguments(
     string? Since,
     string RepositoryPath,
     ImmutableArray<string> PluginPaths,
-    bool Check,
     VersionsBelowOne VersionsBelowOne,
     string? ResultFilePath,
     BaseKind? Base = null)
@@ -44,7 +42,8 @@ internal sealed record ToolArguments(
     public const string Usage = """
         Usage: sva --packages <path> [options]
 
-        Tells whether the changes since the last release are major, minor or patch changes, and writes that level on its own to the standard output.
+        Tells whether the changes since the last release are major, minor or patch changes, and writes the bump of the version that they need on its own
+        to the standard output: major, minor, patch, or none when nothing that is shipped changed.
         The packages of the build are compared with those of the release, paired by id: for each framework the public API of the assemblies that code
         compiles against, and then the frameworks, the dependencies, the other files and the metadata. The changes of the sources since the release tell
         what changed without changing the API, through the debug information of the packages (a .snupkg beside each .nupkg, or embedded): a changed
@@ -66,14 +65,12 @@ internal sealed record ToolArguments(
                                         files of the packages are then not compared. Default: release when the base has a version, sources otherwise.
           --plugins <paths>             Plugin assemblies, or directories whose assemblies are read, separated by ';'. Can be given more than once.
                                         Nothing else is loaded as a plugin. git is part of the tool.
-          --check                       Fails when the version of a package is too low for its changes. Against its baseline, a higher major version
-                                        declares a major change, a higher minor version a minor one, and a higher patch version a patch change.
-          --below-one <mode>            What a version below 1.0 needs. shifted, the default: one level less, so that a major change needs a new minor
-                                        version. strict: the same as from 1.0.
-          --result <file>               Also writes the result to this file as JSON: the level, the findings with their files and lines, and the check
-                                        of each package.
+          --below-one <mode>            What a version below 1.0 needs, by the version of the package. shifted, the default: one level less, so that a
+                                        major change needs a minor bump. strict: the same as from 1.0.
+          --result <file>               Also writes the result to this file as JSON: the bump, and the level and the findings of each package with their
+                                        files and lines.
 
-        Exit code: 0 when the comparison ran, 1 when it could not run, and 2 when --check found a version that is too low.
+        Exit code: 0 when the comparison ran, and 1 when it could not run.
         """;
 
     /// <summary>
@@ -86,7 +83,6 @@ internal sealed record ToolArguments(
     private const string SinceOption = "--since";
     private const string RepositoryOption = "--repository";
     private const string PluginsOption = "--plugins";
-    private const string CheckOption = "--check";
     private const string BelowOneOption = "--below-one";
     private const string ResultOption = "--result";
     private const string BaseOption = "--base";
@@ -114,19 +110,12 @@ internal sealed record ToolArguments(
         string? since = null;
         string? repositoryPath = null;
         var pluginPaths = ImmutableArray.CreateBuilder<string>();
-        var check = false;
         var versionsBelowOne = VersionsBelowOne.Shifted;
         string? resultFilePath = null;
         BaseKind? baseKind = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var option = arguments[index];
-            if (option == CheckOption)
-            {
-                check = true;
-                continue;
-            }
-
             if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption))
             {
                 return R.Error($"The option '{option}' is not known.");
@@ -186,6 +175,6 @@ internal sealed record ToolArguments(
             return R.Error($"The options '{BaseOption}' and '{BaselineOption}' cannot be given together: a baseline is what the packages are compared with.");
         }
 
-        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), check, versionsBelowOne, resultFilePath, baseKind));
+        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), versionsBelowOne, resultFilePath, baseKind));
     }
 }

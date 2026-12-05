@@ -37,13 +37,14 @@ internal static class ResultWriter
         if (results.Count > 0)
         {
             writer.WriteString("level", Format(results.Max(x => x.Comparison.Level)));
+            writer.WriteString("bump", Format(results.Max(x => x.RequiredLevel)));
         }
         else
         {
             writer.WriteNull("level");
+            writer.WriteNull("bump");
         }
 
-        writer.WriteBoolean("check", arguments.Check);
         writer.WriteString("versionsBelowOne", Format(arguments.VersionsBelowOne));
         if (sourceContext != null)
         {
@@ -83,9 +84,7 @@ internal static class ResultWriter
         writer.WriteString("commit", comparison.Package.RepositoryCommit);
         writer.WriteString("baseCommit", comparison.BasePackage.RepositoryCommit);
         writer.WriteString("level", Format(comparison.Level));
-        writer.WriteString("requiredLevel", Format(result.RequiredLevel));
-        writer.WriteString("declaredLevel", comparison.IsBaseVersionKnown ? Format(comparison.DeclaredLevel) : null);
-        writer.WriteBoolean("isVersionHighEnough", result.IsVersionHighEnough);
+        writer.WriteString("bump", Format(result.RequiredLevel));
         writer.WriteStartArray("otherContracts");
         foreach (var otherContract in Enum.GetValues<OtherContracts>().Where(x => x != OtherContracts.None && comparison.OtherContracts.HasFlag(x)))
         {
