@@ -7,6 +7,9 @@
 
 namespace Sundew.ChangeAnalysis.Git.Development.IntegrationTests;
 
+using System;
+using System.Diagnostics;
+using System.IO;
 using System.Threading.Tasks;
 using AwesomeAssertions;
 using Sundew.ChangeAnalysis.Changes;
@@ -49,6 +52,47 @@ public class GitChangeSourcePluginFixture
         result.IsSuccess.Should().BeTrue();
         result.Value!.FileChanges.Should().Equal(new ModifiedFile(path, First, Second));
         result.Value.Bases.Should().Equal(new ChangeBase(release, "v.1.0.0"));
+        result.Value.RootDirectory.Should().Be(repository.Path);
+    }
+
+    [Test]
+    public void GetRootDirectory_When_PathGoesThroughALink_Then_RootShouldBeTheRepositoryThatGitFinds()
+    {
+        // A link in one repository that leads into another: git is run in the other one, and so is the tool.
+        using var outer = new TemporaryRepository();
+        using var inner = new TemporaryRepository();
+        inner.Write(CalculatorPath, First);
+        var intoInner = outer.GetPath("Libraries/Inner");
+        var toInnerRoot = outer.GetPath("Libraries/InnerRoot");
+        Directory.CreateDirectory(outer.GetPath("Libraries"));
+        try
+        {
+            CreateLink(intoInner, inner.GetPath("Source"));
+            CreateLink(toInnerRoot, inner.Path);
+            var testee = new GitChangeSourcePlugin();
+
+            var intoInnerRoot = testee.GetRootDirectory(intoInner);
+            var toInnerRootRoot = testee.GetRootDirectory(toInnerRoot);
+            var outerRoot = testee.GetRootDirectory(outer.GetPath("Libraries"));
+
+            intoInnerRoot.Should().Be(inner.Path);
+            outer.Git("-C", intoInner, "rev-parse", "--show-toplevel").Trim().Replace('/', Path.DirectorySeparatorChar).Should().BeEquivalentTo(inner.Path);
+
+            // A link to the root of a repository is that repository as the path spells it.
+            toInnerRootRoot.Should().Be(toInnerRoot);
+            outerRoot.Should().Be(outer.Path);
+        }
+        finally
+        {
+            // Only the links are deleted, not what they lead to.
+            foreach (var link in new[] { intoInner, toInnerRoot })
+            {
+                if (Directory.Exists(link))
+                {
+                    Directory.Delete(link, false);
+                }
+            }
+        }
     }
 
     [Test]
@@ -73,5 +117,20 @@ public class GitChangeSourcePluginFixture
 
         result.IsSuccess.Should().BeTrue();
         result.Value!.FileChanges.Should().HaveCount(expectedCount).And.Contain(new AddedFile(mainPath, "public class Main;"));
+    }
+
+    private static void CreateLink(string path, string target)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            // A junction needs no privilege, unlike a symbolic link.
+            using var process = Process.Start(new ProcessStartInfo("cmd", ["/c", "mklink", "/J", path, target]) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+            process.WaitForExit();
+            process.ExitCode.Should().Be(0);
+        }
+        else
+        {
+            Directory.CreateSymbolicLink(path, target);
+        }
     }
 }

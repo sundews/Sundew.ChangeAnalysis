@@ -88,7 +88,17 @@ internal static class Program
             return Fail(changeSourceCreateError);
         }
 
+        // The rules that make every test impacted are read before anything is loaded, so that a file that is not valid fails at once.
+        // A change source that does not know the root of the repository finds its changes from the repository path, so the rules are read from there and their paths are relative to it.
         var rootDirectory = changeSourcePlugin.GetRootDirectory(arguments.RepositoryPath);
+        var ruleRootDirectory = rootDirectory ?? (Directory.Exists(arguments.RepositoryPath) ? Path.GetFullPath(arguments.RepositoryPath) : Path.GetDirectoryName(Path.GetFullPath(arguments.RepositoryPath)));
+        var configurationRules = ImmutableArray<ImpactAllRule>.Empty;
+        if (arguments.ReadsConfiguration && !ImpactAllConfiguration.Read(ruleRootDirectory).TryGet(out configurationRules, out var configurationError))
+        {
+            return Fail(configurationError);
+        }
+
+        ImpactAllRule[] impactAllRules = [.. configurationRules, .. arguments.ImpactAllRules.IsDefault ? [] : arguments.ImpactAllRules];
         if (!(await LoadAsync(arguments.AssemblyDirectory, entryPointPlugin, rootDirectory, cancellationToken).ConfigureAwait(false)).TryGet(out var codeBase, out var loadError))
         {
             return Fail(loadError);
@@ -96,13 +106,14 @@ internal static class Program
 
         // The result file of an earlier run is not a change of the code, wherever it was written.
         string[] excludedPaths = arguments.ResultFilePath != null ? [arguments.ResultFilePath] : [];
-        var analysisResult = await new ImpactAnalyzer(entryPointPlugin.EntryPointProvider)
-            .AnalyzeAsync(new ExcludingChangeSource(changeSource, excludedPaths), codeBase.CodeBaseIndex, cancellationToken)
-            .ConfigureAwait(false);
-        if (!analysisResult.TryGet(out var result, out var changeSourceError))
+        var changesResult = await new ExcludingChangeSource(changeSource, excludedPaths).GetChangesAsync(cancellationToken).ConfigureAwait(false);
+        if (!changesResult.TryGet(out var changeSet, out var changeSourceError))
         {
             return Fail(changeSourceError.Message);
         }
+
+        var result = await new ImpactAnalyzer(entryPointPlugin.EntryPointProvider).AnalyzeAsync(changeSet, codeBase.CodeBaseIndex, cancellationToken).ConfigureAwait(false);
+        var impactAllMatch = ImpactAllMatcher.Match(impactAllRules, changeSet, result, codeBase.CodeBaseIndex, ruleRootDirectory);
 
         // The output directory of a test project has the assemblies of the projects it references too, whose entry points are not the ones that were built.
         var assemblyName = codeBase.RootAssemblyName;
@@ -113,7 +124,21 @@ internal static class Program
             var resultFilePath = Path.GetFullPath(arguments.ResultFilePath);
             Directory.CreateDirectory(Path.GetDirectoryName(resultFilePath)!);
             await using var stream = new FileStream(resultFilePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-            ResultWriter.Write(stream, arguments, assemblyName, entryPointPlugin, result, entryPoints, impactedEntryPoints);
+            ResultWriter.Write(stream, arguments, assemblyName, entryPointPlugin, result, entryPoints, impactedEntryPoints, impactAllMatch);
+        }
+
+        var entryPointsOfAssembly = assemblyName == null ? "tests" : $"tests of {assemblyName}";
+        if (impactAllMatch != null)
+        {
+            // Every test is impacted, and the plugin selects them all with one filter when its runner has one.
+            var filters = entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAll ? [filterOfAll] : entryPoints.Select(entryPointPlugin.GetFilter).ToArray();
+            foreach (var filter in filters)
+            {
+                Console.Out.WriteLine(filter);
+            }
+
+            Console.Error.WriteLine($"Impact analysis: all {entryPoints.Length} {entryPointsOfAssembly} are impacted by the changes since {arguments.Since}, because {impactAllMatch.Describe()}.");
+            return Succeeded;
         }
 
         foreach (var impactedEntryPoint in impactedEntryPoints)
@@ -121,7 +146,6 @@ internal static class Program
             Console.Out.WriteLine(entryPointPlugin.GetFilter(impactedEntryPoint.EntryPoint));
         }
 
-        var entryPointsOfAssembly = assemblyName == null ? "tests" : $"tests of {assemblyName}";
         Console.Error.WriteLine($"Impact analysis: {impactedEntryPoints.Length} of {entryPoints.Length} {entryPointsOfAssembly} are impacted by the changes since {arguments.Since}.");
 
         // A source file that is not one of the projects belongs to a project that the analyzed one does not reference. What other files impact is not known.

@@ -125,8 +125,10 @@ public static class BuildOutputReader
             if (Directory.Exists(Path.Combine(current, GitDirectoryName)) || File.Exists(Path.Combine(current, GitDirectoryName)))
             {
                 var options = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                var repositoryDirectory = current;
                 var projectFiles = Directory.EnumerateFiles(current, assemblyName + ProjectFileExtension, options)
                     .Where(x => !x.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(segment => OutputDirectoryNames.Contains(segment, StringComparer.OrdinalIgnoreCase)))
+                    .Where(x => !IsInNestedRepository(x, repositoryDirectory))
                     .Take(2)
                     .ToList();
                 return projectFiles.Count == 1 ? projectFiles[0] : null;
@@ -134,6 +136,21 @@ public static class BuildOutputReader
         }
 
         return null;
+    }
+
+    private static bool IsInNestedRepository(string filePath, string repositoryDirectory)
+    {
+        // A directory below the repository with .git of its own is another repository, a submodule or a worktree, such as a copy of the repository that a tool works in.
+        for (var directory = Path.GetDirectoryName(filePath); directory != null && directory.Length > repositoryDirectory.Length; directory = Path.GetDirectoryName(directory))
+        {
+            var gitPath = Path.Combine(directory, GitDirectoryName);
+            if (Directory.Exists(gitPath) || File.Exists(gitPath))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static (string? FilePath, HashSet<string> ProjectAssemblyFileNames) FindDependenciesFile(string directory, string? rootAssemblyName)

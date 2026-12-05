@@ -31,6 +31,7 @@ internal static class ResultWriter
     /// <param name="result">The result of the analysis.</param>
     /// <param name="entryPoints">The entry points that are reported.</param>
     /// <param name="impactedEntryPoints">The impacted entry points that are reported.</param>
+    /// <param name="impactAllMatch">The rule that a change matched, which makes every entry point impacted, or <c>null</c>.</param>
     public static void Write(
         Stream stream,
         ToolArguments arguments,
@@ -38,7 +39,8 @@ internal static class ResultWriter
         IEntryPointPlugin entryPointPlugin,
         ImpactAnalysisResult result,
         IReadOnlyList<EntryPoint> entryPoints,
-        IReadOnlyList<ImpactedEntryPoint> impactedEntryPoints)
+        IReadOnlyList<ImpactedEntryPoint> impactedEntryPoints,
+        ImpactAllMatch? impactAllMatch = null)
     {
         using var writer = new Utf8JsonWriter(stream, WriterOptions);
         writer.WriteStartObject();
@@ -49,6 +51,25 @@ internal static class ResultWriter
 
         writer.WriteString("since", arguments.Since);
         writer.WriteNumber("entryPoints", entryPoints.Count);
+        if (impactAllMatch != null)
+        {
+            // A rule that a change matched makes every entry point impacted, whatever the analysis found.
+            writer.WriteStartObject("everything");
+            writer.WriteString("rule", impactAllMatch.Rule.ToString());
+            writer.WriteString("origin", impactAllMatch.Rule.Origin);
+            writer.WriteString("subject", impactAllMatch.Subject);
+            if (impactAllMatch.Project != null)
+            {
+                writer.WriteString("project", impactAllMatch.Project);
+            }
+
+            writer.WriteEndObject();
+        }
+        else
+        {
+            writer.WriteNull("everything");
+        }
+
         writer.WriteStartArray("impactedEntryPoints");
         foreach (var impactedEntryPoint in impactedEntryPoints)
         {
@@ -57,9 +78,12 @@ internal static class ResultWriter
 
         writer.WriteEndArray();
 
-        // A runner may take one filter for each run, so these are the runs that run exactly the impacted entry points.
+        // A runner may take one filter for each run, so these are the runs that run exactly the impacted entry points, or all of them.
+        var filters = impactAllMatch == null
+            ? entryPointPlugin.GetFilters(impactedEntryPoints.Select(x => x.EntryPoint).ToArray())
+            : entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAll ? [filterOfAll] : entryPointPlugin.GetFilters(entryPoints);
         writer.WriteStartArray("filters");
-        foreach (var filter in entryPointPlugin.GetFilters(impactedEntryPoints.Select(x => x.EntryPoint).ToArray()))
+        foreach (var filter in filters)
         {
             writer.WriteStringValue(filter);
         }

@@ -45,21 +45,21 @@ public sealed class GitChangeSourcePlugin : IChangeSourcePlugin
     public const string TagPrefix = "tag:";
 
     private const string GitDirectoryName = ".git";
+    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
     /// <inheritdoc/>
     public string? GetRootDirectory(string path)
     {
-        // The directory of a repository has .git as a directory, and a worktree or a submodule has it as a file.
-        for (var directory = Path.GetFullPath(path); !string.IsNullOrEmpty(directory); directory = Path.GetDirectoryName(directory))
+        // Git resolves the links of the path it is run in, so the repository is the one above what the path leads to, also when the path through a link is in another repository.
+        // The path as it is given is kept when it leads to that same repository.
+        var fullPath = Path.GetFullPath(path);
+        var logicalRoot = FindRootDirectory(fullPath);
+        if (GetRealPath(fullPath) is not { } realPath || PathComparer.Equals(realPath, fullPath) || FindRootDirectory(realPath) is not { } realRoot)
         {
-            var gitPath = Path.Combine(directory, GitDirectoryName);
-            if (Directory.Exists(gitPath) || File.Exists(gitPath))
-            {
-                return directory;
-            }
+            return logicalRoot;
         }
 
-        return null;
+        return logicalRoot != null && PathComparer.Equals(GetRealPath(logicalRoot) ?? logicalRoot, realRoot) ? logicalRoot : realRoot;
     }
 
     /// <inheritdoc/>
@@ -98,5 +98,56 @@ public sealed class GitChangeSourcePlugin : IChangeSourcePlugin
 
         IChangeSource changeSource = new GitChangeSource(path, selection);
         return R.Success(changeSource);
+    }
+
+    private static string? FindRootDirectory(string fullPath)
+    {
+        // The directory of a repository has .git as a directory, and a worktree or a submodule has it as a file.
+        for (var directory = fullPath; !string.IsNullOrEmpty(directory); directory = Path.GetDirectoryName(directory))
+        {
+            var gitPath = Path.Combine(directory, GitDirectoryName);
+            if (Directory.Exists(gitPath) || File.Exists(gitPath))
+            {
+                return directory;
+            }
+        }
+
+        return null;
+    }
+
+    private static string? GetRealPath(string fullPath, int depth = 0)
+    {
+        // Each directory of the path that is a link, such as a symbolic link or a junction, is replaced by what it leads to, which may go through links itself.
+        const int MaximumDepth = 40;
+        if (depth > MaximumDepth)
+        {
+            return null;
+        }
+
+        var pathRoot = Path.GetPathRoot(fullPath) ?? string.Empty;
+        var current = pathRoot;
+        try
+        {
+            foreach (var name in fullPath[pathRoot.Length..].Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, name);
+                var directory = new DirectoryInfo(current);
+                if (directory.Exists && directory.LinkTarget != null && directory.ResolveLinkTarget(true) is { } target)
+                {
+                    if (GetRealPath(Path.TrimEndingDirectorySeparator(target.FullName), depth + 1) is not { } realTarget)
+                    {
+                        return null;
+                    }
+
+                    current = realTarget;
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+
+        return Path.TrimEndingDirectorySeparator(current);
     }
 }

@@ -40,4 +40,11 @@ public interface IEntryPointPlugin
     /// <param name="entryPoints">Entry points that <see cref="EntryPointProvider"/> created.</param>
     /// <returns>The filters.</returns>
     ImmutableArray<string> GetFilters(IReadOnlyList<EntryPoint> entryPoints);
+
+    /// <summary>
+    /// Gets the filter that selects every entry point of the specified assembly in one run, which is what the tool writes when a rule says that every entry point is impacted.
+    /// </summary>
+    /// <param name="assemblyName">The name of the assembly, or <c>null</c> for those of all assemblies.</param>
+    /// <returns>The filter, or <c>null</c> when the runner has none, so that the filter of each entry point is written.</returns>
+    string? GetFilterOfAll(string? assemblyName) => null;
 }

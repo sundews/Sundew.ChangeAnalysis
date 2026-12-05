@@ -42,12 +42,18 @@ public sealed record ChangeSet(ValueArray<FileChange> FileChanges, ValueArray<Ch
     public static ChangeSet Empty { get; } = new(ValueArray<FileChange>.Empty);
 
     /// <summary>
+    /// Gets the root directory of the repository as the paths of the changes spell it, or <c>null</c> when the change source does not tell.
+    /// It may be spelled otherwise than the path that the repository was given by, such as when that path goes through a link, which git resolves.
+    /// </summary>
+    public string? RootDirectory { get; init; }
+
+    /// <summary>
     /// Creates a change set that contains the changes and the bases of this change set followed by those of the specified one.
     /// </summary>
     /// <param name="other">The other change set.</param>
     /// <returns>The merged change set.</returns>
     public ChangeSet Merge(ChangeSet other)
     {
-        return new ChangeSet(this.FileChanges.Concat(other.FileChanges).ToValueArray(), this.Bases.Concat(other.Bases).ToValueArray());
+        return new ChangeSet(this.FileChanges.Concat(other.FileChanges).ToValueArray(), this.Bases.Concat(other.Bases).ToValueArray()) { RootDirectory = this.RootDirectory ?? other.RootDirectory };
     }
 }

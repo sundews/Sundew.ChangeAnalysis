@@ -22,10 +22,10 @@ Both ends are [plugins](#plugins) of `sia`: git and TUnit are part of it, and ot
 
 The second analysis is [the level of a change](#the-level-of-a-change): `sva` says whether the changes since the last release are major, minor or patch changes.
 It compares the packages of the build with those of the release (the public API of their assemblies, their frameworks, dependencies and files),
-and the changes of the sources since the tag of the release tell what changed without changing the API. With `--check` it fails when the version of a package is too low for its changes.
+and the changes of the sources since the tag of the release tell what changed without changing the API. It writes the bump that the version needs, `major`, `minor`, `patch` or `none`, for what computes the version.
 
 ```powershell
-sva --packages artifacts --check
+sva --packages artifacts
 ```
 
 ```
@@ -52,7 +52,7 @@ dotnet tool install --global Sundew.ChangeAnalysis.Impact.Tool
 ```
 
 ```
-sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] [--entry-points <name>] [--plugins <paths>] [--result <file>]
+sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] [--entry-points <name>] [--plugins <paths>] [--result <file>] [--impact-all <rule>] [--no-config]
 ```
 
 | Option | |
@@ -63,6 +63,8 @@ sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] 
 | `--entry-points` | The plugin that finds the tests, such as `tunit`. Default: the one whose test framework is among the assemblies. |
 | `--plugins` | Plugin assemblies, or directories whose assemblies are read, separated by `;`. Can be given more than once. See [Plugins](#plugins). |
 | `--result` | Also writes the result to this file as JSON: why each test is impacted, the changed declarations and the filters to run the tests. The file is never counted as a change. |
+| `--impact-all` | A rule that makes every test impacted when a change matches it, besides those of `.sia.json`: `path:<glob>`, `project:<name or path>`, `namespace:<name>` or `unanalyzed`. Can be given more than once. See [When everything is impacted](#when-everything-is-impacted). |
+| `--no-config` | The rules of the `.sia.json` file at the root of the repository are not read. |
 
 The impacted tests go to the standard output, one on each line as the filter that selects it, for TUnit its tree node path, and nothing else does. A summary and the warnings go to the standard error:
 
@@ -96,6 +98,37 @@ The tool only needs the output directory, because what the build knew is found t
 * **What a build server wrote as `/_/`** in the debug information (`ContinuousIntegrationBuild`) is the root of the repository of `--repository`, which the change source finds.
 
 A project that is built without debug information (`DebugType` `none`) does not say which files are its sources: the tool then warns (SIA1003), and a change of a source file in the directory of that project impacts the project as a whole.
+
+### When everything is impacted
+Some changes impact more than the code shows: a build file such as `Directory.Build.props`, the version of the SDK, data that the tests read, or code that is reached through reflection.
+Rules say which changes make every test impacted. They are kept in a `.sia.json` file at the root of the repository, and `--impact-all` adds rules on the command line:
+
+```json
+{
+  "impactAll": {
+    "paths": [ "Source/Directory.Build.props", "Source/Directory.Packages.props", "global.json", "eng/**" ],
+    "projects": [ "Sundew.Base.Primitives" ],
+    "namespaces": [ "Sundew.Base.Reflection" ],
+    "unanalyzed": true
+  }
+}
+```
+
+| Rule | Matches when | `--impact-all` |
+| --- | --- | --- |
+| `paths` | a changed file, on either side of a rename, matches a glob relative to the root of the repository, such as `.editorconfig` or `eng/**`: `**` stands for any directories, `*` for any characters but `/`, and `?` for one of them. Without a root from the change source, `.sia.json` is read from `--repository` and the globs are relative to it | `path:eng/**` |
+| `projects` | a file of the project changes: a file that it compiles, its project file, or a file in its directory outside `bin` and `obj` that no project below it has. A member of the project that only a change in another project affects, such as one that a removed override overrode, does not count. A project is named by its assembly, its project file, such as `Shop.csproj`, or the path of its project file relative to the root. A pattern with `*` or `?` names every project that matches it: in a name, such as `Shop.*` or `*.Tests`, `*` stands for any characters; with a `/` it is a glob of the paths of project files, as in `paths`, such as `src/**/*.csproj` | `project:Sundew.Base.Primitives` |
+| `namespaces` | a declaration changes whose qualified name is in the namespace or below it, and not a member that only a removal elsewhere affected; in the name, `*` stands for any characters, so `*.Reflection` matches `Sundew.Base.Reflection.TypeHelper.Get`. For a project without debug information, the changed declarations are read from the texts of the changed file | `namespace:Sundew.Base.Reflection` |
+| `unanalyzed` | a file changes that is not a C# source, whose impact is not known | `unanalyzed` |
+
+When a change matches a rule, the standard output is the one filter that selects every test, for TUnit `/Shop.Tests/*/*/*`, and the standard error says which rule and which change:
+
+```
+Impact analysis: all 2 tests of Shop.Tests are impacted by the changes since origin/main, because Source/Directory.Build.props matches the path rule 'Source/Directory.Build.props' of .sia.json.
+```
+
+The result file then has `everything`, with the rule, where it was given and what matched it, and `filters` is the filter that selects every test. Without a `.sia.json` file and `--impact-all`, nothing makes every test impacted.
+An entry point plugin gives the filter that selects every test with `IEntryPointPlugin.GetFilterOfAll`; for one that does not, the filter of each test is written.
 
 ### Running the impacted tests
 A TUnit test project is an application that takes one `--treenode-filter`, so each listed test can be run on its own:
@@ -350,7 +383,7 @@ dotnet tool install --global Sundew.ChangeAnalysis.Versioning.Tool
 ```
 
 ```
-sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--baseline <path>] [--plugins <paths>] [--check] [--below-one <mode>] [--result <file>]
+sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--baseline <path>] [--base <kind>] [--plugins <paths>] [--below-one <mode>] [--result <file>]
 ```
 
 | Option | |
@@ -361,27 +394,27 @@ sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--base
 | `--baseline` | The packages that consumers have, in the same forms as `--packages`. Default: the packages of the version of the tag, see [Where the release comes from](#where-the-release-comes-from). Without `--since`, only the packages are compared and git plays no part. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. |
 | `--base` | What the packages are compared with when `--baseline` is not given: `release`, the packages of the version in the name of the base, or `sources`, the sources as they were at the base, see [Without a release](#without-a-release-the-source-base). Default: `release` when the name of the base has a version, `sources` otherwise. |
 | `--plugins` | Plugin assemblies, or directories whose assemblies are read, separated by `;`, for another change source than git, as for [`sia`](#plugins). |
-| `--check` | Fails when the version of a package is too low for its changes, see [The check](#the-check). |
-| `--below-one` | What a version below 1.0 needs: `shifted`, the default, one level less, so that a major change needs a new minor version; `strict`, the same as from 1.0. |
-| `--result` | Also writes the result to this file as JSON: the level, the findings with their files and lines, and the check of each package. |
+| `--below-one` | What a version below 1.0 needs, by the version of the package: `shifted`, the default, one level less, so that a major change needs a minor bump; `strict`, the same as from 1.0. |
+| `--result` | Also writes the result to this file as JSON: the bump, and the level and the findings of each package with their files and lines. |
 
-The packages are paired by id, and each package is compared with its baseline. The level of the changes goes to the standard output on its own, `major`, `minor`, `patch` or `none`, and nothing else does.
-It is the highest level of all packages, because the packages of a repository share their version. The findings go to the standard error, with the file and the line of the declaration they are about when the changes of the sources say so:
+The packages are paired by id, and each package is compared with its baseline. The bump that the version needs goes to the standard output on its own, `major`, `minor`, `patch` or `none`, and nothing else does,
+so that what computes the version, such as a build step, can use it as it is. It is the highest bump of all packages, because the packages of a repository share their version,
+and it is the level of the changes, one level less below 1.0 unless `--below-one strict` is given. The findings go to the standard error, with the file and the line of the declaration they are about when the changes of the sources say so:
 
 ```
 The changes since v.1.4.0 (9d0e8b1): 4 changed files.
-Shop 2.0.0 against 1.4.0: major changes; the version declares a major change.
+Shop 2.0.0 against 1.4.0: major changes.
   MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0, netstandard2.0) at Source/Shop/Order.cs(31) before the change
   MI01 minor: The framework net11.0 was added.
   PA01 patch: The method 'Shop.Order.Send' changed, and the public API shows no difference for it. (Shop.dll, net10.0, netstandard2.0) at Source/Shop/Order.cs(18)
   PA07 patch: The file 'README.md' was changed.
 1 changed file is not shipped by any of the packages, which is no change (NO02): Source/Shop.Tests/OrderFixture.cs.
-Versioning: the changes are major, from 1 package compared with the baseline.
+Versioning: the changes are major and need a major bump, from 1 package compared with the baseline.
 ```
 
 A package without a package in the baseline is a first release: it has no level, and when no package has a baseline, nothing is written to the standard output.
-The exit code is 0 when the comparison ran, 1 with an error (SVA1001) when it could not run or its result could not be written, such as for a path that does not exist, a NuGet.Config file that is not valid, or a release whose packages are not found, and 2 when `--check` found a version that is too low.
-Against the sources of a base whose name has no version, as for a pull request, a package has no declared level, and `--check` does not check it.
+The exit code is 0 when the comparison ran, and 1 with an error (SVA1001) when it could not run or its result could not be written, such as for a path that does not exist, a NuGet.Config file that is not valid, or a release whose packages are not found.
+The versions of the packages play no part, besides telling a version below 1.0: `sva` tells the bump, and what sets the version applies it.
 
 ### Where the release comes from
 The base of the changes is the latest release tag, `v.` and the version by default, so a repository that is released needs no option. The version in its name says which packages consumers have,
@@ -404,7 +437,7 @@ Shop 1.5.0 against the sources of origin/main (5c1d2e7): major changes.
   MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0) at Source/Shop/Order.cs(31) before the change
 ```
 The assemblies that were compiled against are found by the ids of their modules in the reference packs of the .NET installation and in the packages and projects that the restore of each project resolved, as its `obj/project.assets.json` lists them, so the comparison runs where the packages were built.
-An assembly whose sources did not change is not compiled. `--base sources` compares with the sources of a release as well, whose version is then in the name of its tag; without a version, `--check` has nothing to check against and says so.
+An assembly whose sources did not change is not compiled. `--base sources` compares with the sources of a release as well.
 What a source base does not see:
 * **Frameworks, dependencies and packed files**, which only the packages have.
 * **Code that generators wrote** is that of the current build on both sides, so a change that only shows in it, such as one of the generator itself, is not seen, and a warning says so when a project or build file changed.
@@ -447,23 +480,16 @@ What a package has besides its API is not compared: the command line of a .NET t
 A warning (SVA1003) names them, and their level is your call. The bodies of members are not compared either, because the assemblies of two builds always differ: the changes of the sources tell a patch change from none,
 and without them, with `--baseline` alone, a package base cannot.
 
-### The check
-The version of a package declares a level against its baseline: a higher major version declares a major change, a higher minor version a minor one, and a higher patch version a patch change.
-With `--check`, a declared level below the one that the changes need is an error, which names the version to raise to:
-
-```
-Sundew.ChangeAnalysis.Versioning : error SVA1002: The version 1.5.0 of Shop declares a minor change against 1.4.0, and its changes need a major change: raise the version to 2.0.
-```
-
-Declaring more than the changes need is always allowed, and that is how a change of behavior is expressed: raise the version by hand.
-Below 1.0, Semantic Versioning allows anything, and by default a major change needs a new minor version and a minor change a new patch version.
+### The bump
+The bump is the least that the changes need. A bump above it is always allowed, and that is how a change of behavior is expressed, which the comparison cannot see.
+Below 1.0, Semantic Versioning allows anything, and by default a major change needs a minor bump and a minor change a patch bump.
 
 ### The result file
 
 ```json
 {
   "level": "major",
-  "check": true,
+  "bump": "major",
   "versionsBelowOne": "shifted",
   "base": { "name": "v.1.4.0", "commit": "9d0e8b1c2a" },
   "packages": [
@@ -475,9 +501,7 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
       "commit": "4f1c2e9a7b",
       "baseCommit": "9d0e8b1c2a",
       "level": "major",
-      "requiredLevel": "major",
-      "declaredLevel": "major",
-      "isVersionHighEnough": true,
+      "bump": "major",
       "otherContracts": [],
       "findings": [
         {
@@ -496,7 +520,8 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
 }
 ```
 
-* `base`: the base of the changes of the sources, such as the tag of the release, when they were compared. For a package, `package` when it was compared with a package, and `sources` when it was compared with its sources at the base, whose `baseVersion` and `declaredLevel` are `null` when the name of the base has no version.
+* `base`: the base of the changes of the sources, such as the tag of the release, when they were compared. For a package, `package` when it was compared with a package, and `sources` when it was compared with its sources at the base, whose `baseVersion` is `null` when the name of the base has no version.
+* `level` and `bump`: the level of the changes, and the bump of the version that they need, for all packages and for each of them.
 * `subject`: the documentation comment id of a symbol, the name of a declaration, or the framework, assembly, dependency, file or metadata element that a finding is about.
 * `location`: the file and the line of a finding, relative to the root of the repository; `isBeforeChange` when the line is one of the file before the change, as for what was removed. The line is 0 for a file as a whole.
 * `notes`: what could not be compared, such as an assembly that could not be read or a project file that changed; at the end, what the comparison of the sources could not look at for the repository as a whole, such as a build file that several projects share.

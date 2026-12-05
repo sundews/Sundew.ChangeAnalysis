@@ -9,8 +9,10 @@ namespace Sundew.ChangeAnalysis.Impact.Tool.Development.IntegrationTests;
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AwesomeAssertions;
@@ -176,10 +178,17 @@ public class ToolFixture(SampleRepository repository)
             await repository.RebuildAsync("DebugType=none");
 
             var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
+            var inNamespace = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.SeasonalDiscountPolicy");
+            var inOtherNamespace = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.NoDiscountPolicy");
 
             // The dependencies file of the test project says which assemblies are projects, and the project file of one without debug information is the one of the repository that has its name.
             result.Error.Should().Contain("warning SIA1003").And.Contain("Shop has no debug information");
             result.OutputLines.Should().BeEquivalentTo(PriceTestNode, TaxTestNode);
+
+            // What changed is read from the texts of the file, since the assembly does not say what the file declares.
+            inNamespace.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            inNamespace.Error.Should().Contain("because Shop.SeasonalDiscountPolicy.Apply changed, which the namespace rule 'Shop.SeasonalDiscountPolicy' given with --impact-all matches.");
+            inOtherNamespace.OutputLines.Should().BeEquivalentTo(PriceTestNode, TaxTestNode);
         }
         finally
         {
@@ -210,6 +219,398 @@ public class ToolFixture(SampleRepository repository)
 
             result.Output.Should().BeEmpty();
             result.Error.Should().Contain("warning SIA1003: 1 changed file is not a C# source, so what it impacts is not known: README.md.");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_AChangedFileMatchesAPathRuleOfTheConfiguration_Then_EveryTestShouldBeImpacted()
+    {
+        try
+        {
+            repository.Write(".sia.json", """{ "impactAll": { "paths": [ "README.md", "eng/**" ] } }""");
+            repository.Write("README.md", "# Shop\n\nChanged.");
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath);
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.Error.Should().Contain("Impact analysis: all 2 tests of Shop.Tests are impacted by the changes since HEAD, because README.md matches the path rule 'README.md' of .sia.json.");
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            var everything = document.RootElement.GetProperty("everything");
+            everything.GetProperty("rule").GetString().Should().Be("path:README.md");
+            everything.GetProperty("origin").GetString().Should().Be(".sia.json");
+            everything.GetProperty("subject").GetString().Should().Be("README.md");
+            document.RootElement.GetProperty("filters").EnumerateArray().Select(x => x.GetString()).Should().Equal("/Shop.Tests/*/*/*");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    [Arguments("path:eng/**", "eng/build/Versions.props", true)]
+    [Arguments("path:eng/*.props", "eng/build/Versions.props", false)]
+    [Arguments("path:.config/dotnet-tools.json", ".config/dotnet-tools.json", true)]
+    [Arguments("path:./.github/**", ".github/workflows/ci.yml", true)]
+    [Arguments("path:.editorconfig", "editorconfig", false)]
+    [Arguments("project:Shop", "Shop/notes.txt", true)]
+    [Arguments("project:Shop.csproj", "Shop/notes.txt", true)]
+    [Arguments("project:Shop/Shop.csproj", "Shop/notes.txt", true)]
+    [Arguments("project:/Shop/Shop.csproj", "Shop/notes.txt", true)]
+    [Arguments("project:Shop.Reporting", "Shop/notes.txt", false)]
+    [Arguments("project:Shop.R*", "Shop.Reporting/notes.txt", true)]
+    [Arguments("project:*.Reporting", "Shop/notes.txt", false)]
+    [Arguments("project:Sh?p", "Shop/notes.txt", true)]
+    [Arguments("project:Shop.R*.csproj", "Shop.Reporting/notes.txt", true)]
+    [Arguments("project:*/Shop.csproj", "Shop/notes.txt", true)]
+    [Arguments("project:**/*.Reporting.csproj", "Shop/notes.txt", false)]
+    [Arguments("project:Tool*", "Tools/Tools.csproj|Tools/notes.txt", true)]
+    [Arguments("project:Shop**/*.csproj", "Shop.Reporting/notes.txt", true)]
+    [Arguments("project:Shop**/*.csproj", "Shopping.csproj", false)]
+    [Arguments("path:eng/Tool**/*.props", "eng/Tools.props", false)]
+    [Arguments("path:eng/Tool**/*.props", "eng/Tools/Versions.props", true)]
+    [Arguments("project:Shop", "Shop/Plugins/Plugins.csproj", false)]
+    [Arguments("project:Shop", "Shop/Plugins/Plugins.csproj|Shop/Plugins/notes.txt", false)]
+    [Arguments("unanalyzed", "Shop/notes.txt", true)]
+    public async Task RunTool_When_ARuleIsGivenOnTheCommandLine_Then_EveryTestShouldBeImpactedWhenAChangeMatchesIt(string rule, string changedPaths, bool isEverything)
+    {
+        try
+        {
+            foreach (var changedPath in changedPaths.Split('|'))
+            {
+                repository.Write(changedPath, "Changed");
+            }
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", rule);
+
+            result.ExitCode.Should().Be(0, result.Error);
+            if (isEverything)
+            {
+                result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+                result.Error.Should().Contain("Impact analysis: all 2 tests of Shop.Tests are impacted").And.Contain("given with --impact-all");
+            }
+            else
+            {
+                result.Output.Should().BeEmpty();
+            }
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ANestedRepositoryHasACopyOfAProject_Then_TheProjectOfTheRepositoryShouldMatch()
+    {
+        var nested = repository.GetPath("Nested");
+        try
+        {
+            // A worktree or a clone inside the repository, such as one that a tool works in, has copies of its projects.
+            repository.Write("Tools/Tools.csproj", "<Project />");
+            repository.Write("Tools/notes.txt", "Notes");
+            await repository.GitAsync("init", "--quiet", "Nested");
+            repository.Write("Nested/Tools/Tools.csproj", "<Project />");
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Tools");
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.Error.Should().Contain("because Tools/").And.Contain("is a change of the project 'Tools'");
+        }
+        finally
+        {
+            // Git does not clean a nested repository.
+            if (Directory.Exists(nested))
+            {
+                foreach (var file in Directory.EnumerateFiles(nested, "*", SearchOption.AllDirectories))
+                {
+                    File.SetAttributes(file, FileAttributes.Normal);
+                }
+
+                Directory.Delete(nested, true);
+            }
+
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_AProjectRuleHasAWildcard_Then_TheProjectThatMatchedShouldBeNamed()
+    {
+        try
+        {
+            repository.Write("Shop.Reporting/notes.txt", "Changed");
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath, "--impact-all", "project:*.Reporting");
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.Error.Should().Contain("because Shop.Reporting/notes.txt is a change of the project 'Shop.Reporting', which the project rule '*.Reporting' given with --impact-all matches.");
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            var everything = document.RootElement.GetProperty("everything");
+            everything.GetProperty("rule").GetString().Should().Be("project:*.Reporting");
+            everything.GetProperty("project").GetString().Should().Be("Shop.Reporting");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ADeclarationInANamespaceOfARuleChanged_Then_EveryTestShouldBeImpacted()
+    {
+        try
+        {
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var inNamespace = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop");
+            var withWildcard = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.Seasonal*");
+            var withWildcardAbove = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:*hop");
+            var inOtherNamespace = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.Reporting");
+
+            inNamespace.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            inNamespace.Error.Should().Contain("because Shop.SeasonalDiscountPolicy.Apply changed, which the namespace rule 'Shop' given with --impact-all matches.");
+            withWildcard.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            withWildcardAbove.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            inOtherNamespace.OutputLines.Should().Equal(PriceTestNode);
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_AMemberThatImplementsOneOfAnotherProjectIsRemoved_Then_OnlyRulesOfItsOwnProjectShouldMatch()
+    {
+        try
+        {
+            const string ReportDiscountPolicyPath = "Shop.Reporting/ReportDiscountPolicy.cs";
+            const string ReportDiscountPolicy = """
+                namespace Shop.Reporting;
+
+                public sealed class ReportDiscountPolicy : Shop.IDiscountPolicy
+                {
+                    public decimal Apply(decimal price)
+                    {
+                        return price;
+                    }
+                }
+                """;
+            repository.Write(ReportDiscountPolicyPath, ReportDiscountPolicy);
+            await repository.GitAsync("add", "--all");
+            await repository.GitAsync("commit", "--message", "Report discount policy");
+            await repository.BuildAsync();
+            repository.Write(ReportDiscountPolicyPath, ReportDiscountPolicy[..ReportDiscountPolicy.IndexOf("    public", StringComparison.Ordinal)] + "}\n");
+
+            var ofInterfaceProject = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath, "--impact-all", "project:Shop");
+            var ofInterface = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.IDiscountPolicy");
+            var ofOwnProject = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Shop.Reporting");
+
+            // The removal affects the member of the interface, which did not change itself.
+            ofInterfaceProject.ExitCode.Should().Be(0, ofInterfaceProject.Error);
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            document.RootElement.GetProperty("affectedSymbols").EnumerateArray().Select(x => x.GetProperty("symbol").GetString()).Should().Contain(x => x!.StartsWith("Shop.IDiscountPolicy.Apply", StringComparison.Ordinal));
+            ofInterfaceProject.OutputLines.Should().NotContain("/Shop.Tests/*/*/*");
+            ofInterface.OutputLines.Should().NotContain("/Shop.Tests/*/*/*");
+            ofOwnProject.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofOwnProject.Error.Should().Contain("because Shop.Reporting/ReportDiscountPolicy.cs is a change of the project 'Shop.Reporting'");
+
+            // When the member of the interface changes too, that is its change, though the removal reached it first.
+            repository.Write("Shop/IDiscountPolicy.cs", repository.Read("Shop/IDiscountPolicy.cs").Replace("decimal price", "decimal amount", StringComparison.Ordinal));
+            var ofChangedInterfaceProject = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Shop");
+            var ofChangedInterface = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.IDiscountPolicy");
+
+            ofChangedInterfaceProject.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofChangedInterfaceProject.Error.Should().Contain("because Shop/IDiscountPolicy.cs is a change of the project 'Shop'");
+            ofChangedInterface.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofChangedInterface.Error.Should().Contain("because Shop.IDiscountPolicy.Apply changed");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    [Arguments("utf-8")]
+    [Arguments("utf-16")]
+    public async Task RunTool_When_TheConfigurationHasAByteOrderMark_Then_ItsRulesShouldBeRead(string encodingName)
+    {
+        try
+        {
+            // An editor writes a byte order mark of UTF-8, and Windows PowerShell 5.1 writes UTF-16 with one.
+            File.WriteAllText(repository.GetPath(".sia.json"), """{ "impactAll": { "paths": [ "README.md" ] } }""", Encoding.GetEncoding(encodingName));
+            repository.Write("README.md", "# Shop\n\nChanged.");
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    [Arguments("")]
+    [Arguments("Shop")]
+    public async Task RunTool_When_TheRepositoryIsGivenThroughALink_Then_PathRulesShouldMatch(string linkedDirectory)
+    {
+        var link = Path.Combine(Path.GetTempPath(), "sia-link-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                // A junction needs no privilege, unlike a symbolic link.
+                using var process = Process.Start(new ProcessStartInfo("cmd", ["/c", "mklink", "/J", link, repository.GetPath(linkedDirectory)]) { RedirectStandardOutput = true, RedirectStandardError = true })!;
+                await process.WaitForExitAsync();
+                process.ExitCode.Should().Be(0);
+            }
+            else
+            {
+                Directory.CreateSymbolicLink(link, repository.GetPath(linkedDirectory));
+            }
+
+            // A link to a directory inside the repository has the repository above what it leads to, where the rules of .sia.json are read from too.
+            repository.Write(".sia.json", """{ "impactAll": { "paths": [ "eng/**" ] } }""");
+            repository.Write("README.md", "# Shop\n\nChanged.");
+
+            var result = await repository.RunToolInAsync(link, new Dictionary<string, string?>(), AssembliesOption, this.OutputDirectory, RepositoryOption, link, "--impact-all", "path:README.md");
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.Error.Should().Contain("because README.md matches the path rule 'README.md'");
+        }
+        finally
+        {
+            // Only the link is deleted, not what it links to.
+            if (Directory.Exists(link))
+            {
+                Directory.Delete(link, false);
+            }
+
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_TheChangeSourceHasNoRoot_Then_RulesShouldBeReadFromTheRepositoryAndRelativeToIt()
+    {
+        try
+        {
+            repository.Write(".sia.json", """{ "impactAll": { "paths": [ "Shop/*.cs" ] } }""");
+            var fromConfiguration = await repository.RunToolInAsync(
+                repository.Path,
+                new Dictionary<string, string?>(),
+                AssembliesOption,
+                this.OutputDirectory,
+                PluginsOption,
+                Path.GetDirectoryName(repository.GetSamplePluginPath())!,
+                SinceOption,
+                "files#" + SampleRepository.RatesPath,
+                EntryPointsOption,
+                "names");
+
+            fromConfiguration.ExitCode.Should().Be(0, fromConfiguration.Error);
+            fromConfiguration.OutputLines.Should().BeEquivalentTo(PriceTest, TaxTest);
+            fromConfiguration.Error.Should().Contain("matches the path rule 'Shop/*.cs' of .sia.json");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+
+        var result = await repository.RunToolInAsync(
+            repository.Path,
+            new Dictionary<string, string?>(),
+            AssembliesOption,
+            this.OutputDirectory,
+            PluginsOption,
+            Path.GetDirectoryName(repository.GetSamplePluginPath())!,
+            SinceOption,
+            "files#" + SampleRepository.RatesPath,
+            EntryPointsOption,
+            "names",
+            "--impact-all",
+            "path:" + SampleRepository.RatesPath);
+
+        // The plugin gives no filter that selects every test, so the filter of each is written.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.OutputLines.Should().BeEquivalentTo(PriceTest, TaxTest);
+        result.Error.Should().Contain("Impact analysis: all 2 tests of Shop.Tests are impacted");
+    }
+
+    [Test]
+    public async Task RunTool_When_AProjectIsNotOneOfTheTests_Then_ItsRuleShouldMatchTheChangesOfItsOwnFiles()
+    {
+        try
+        {
+            repository.Write("Root.csproj", "<Project />");
+            repository.Write("notes.txt", "Notes");
+            repository.Write("Tools/Tools.csproj", "<Project />");
+            repository.Write("Tools/notes.txt", "Notes");
+            await repository.GitAsync("add", "--all");
+            await repository.GitAsync("commit", "--message", "Projects that are no part of the tests");
+
+            // The project file of another project in the same directory is no file of the project.
+            repository.Write("Shop/Shop.Legacy.csproj", "<Project />");
+            var ofProjectFileBeside = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Shop");
+
+            // A project at the root of the repository has the files that no other project has.
+            repository.Write("Shop/notes.txt", "Changed");
+            var ofOtherProject = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Root");
+            repository.Write("notes.txt", "Changed");
+            var ofRoot = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Root");
+            await repository.GitAsync("reset", "--hard", "HEAD");
+            await repository.GitAsync("clean", "--force", "-d");
+
+            // A deleted project is found by its project file among the changes.
+            Directory.Delete(repository.GetPath("Tools"), true);
+            var ofDeleted = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Tools");
+
+            ofOtherProject.ExitCode.Should().Be(0, ofOtherProject.Error);
+            ofOtherProject.Output.Should().BeEmpty();
+            ofProjectFileBeside.ExitCode.Should().Be(0, ofProjectFileBeside.Error);
+            ofProjectFileBeside.Output.Should().BeEmpty();
+            ofRoot.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofRoot.Error.Should().Contain("because notes.txt is a change of the project 'Root'");
+            ofDeleted.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofDeleted.Error.Should().Contain("is a change of the project 'Tools'");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_TheConfigurationIsNotValid_Then_ToolShouldFailUnlessItIsNotRead()
+    {
+        try
+        {
+            repository.Write(".sia.json", """{ "impactAll": { "path": [ "README.md" ] } }""");
+
+            var withConfiguration = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
+            var withoutConfiguration = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--no-config");
+            var withUnknownRule = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--no-config", "--impact-all", "folder:eng");
+
+            withConfiguration.ExitCode.Should().Be(1);
+            withConfiguration.Error.Should().Contain("error SIA1001").And.Contain("'impactAll.path' of").And.Contain("is not known: the rules are paths, projects, namespaces and unanalyzed.");
+            withoutConfiguration.ExitCode.Should().Be(0, withoutConfiguration.Error);
+            withoutConfiguration.Output.Should().BeEmpty();
+            withUnknownRule.ExitCode.Should().Be(1);
+            withUnknownRule.Error.Should().Contain("The rule 'folder:eng' of --impact-all is not known");
         }
         finally
         {

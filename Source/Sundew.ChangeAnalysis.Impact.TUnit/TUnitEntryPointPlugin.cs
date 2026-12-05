@@ -52,4 +52,10 @@ public sealed class TUnitEntryPointPlugin : IEntryPointPlugin
         // A filter selects tests of one class, and a test application takes one filter, so there is a filter for each run of it.
         return TUnitTreeNodeFilter.Create(entryPoints.OfType<TUnitTest>()).Select(x => x.Filter).ToImmutableArray();
     }
+
+    /// <inheritdoc/>
+    public string? GetFilterOfAll(string? assemblyName)
+    {
+        return TUnitTreeNodeFilter.GetFilterOfAll(assemblyName);
+    }
 }

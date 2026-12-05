@@ -249,7 +249,7 @@ public sealed class ImpactAnalyzer
         }
 
         return new ImpactAnalysisResult(
-            changes.Select(x => new AffectedSymbol(model.GetCodeSymbol(x.Node), x.Kind, x.FilePath)).ToValueArray(),
+            changes.Select(x => new AffectedSymbol(model.GetCodeSymbol(x.Node), x.Kind, x.FilePath, x.IsPropagated)).ToValueArray(),
             impactedEntryPoints.Values.OrderBy(x => x.EntryPoint.Name, StringComparer.Ordinal).ThenBy(x => x.EntryPoint.Symbol.Id, StringComparer.Ordinal).ToValueArray(),
             entryPoints.OrderBy(x => x.Name, StringComparer.Ordinal).ThenBy(x => x.Symbol.Id, StringComparer.Ordinal).ToValueArray(),
             unanalyzedChanges.ToValueArray());

@@ -35,7 +35,7 @@ internal sealed class ChangeResolver
     private readonly List<(string Directory, ProjectSource Source)> projectDirectories = new();
     private readonly HashSet<ProjectSource> sourcesWithoutFiles = new();
     private readonly List<ResolvedChange> changes = new();
-    private readonly HashSet<int> changedNodes = new();
+    private readonly Dictionary<int, int> changeIndexesByNode = new();
     private readonly List<FileChange> unanalyzedChanges = new();
     private readonly List<ChangedConstant> changedConstants = new();
 
@@ -379,7 +379,7 @@ internal sealed class ChangeResolver
             {
                 if (this.model.IsOverridable(member))
                 {
-                    this.AddChange(member, SymbolChangeKind.Modified, path);
+                    this.AddChange(member, SymbolChangeKind.Modified, path, true);
                 }
             }
         }
@@ -389,7 +389,7 @@ internal sealed class ChangeResolver
             this.model.EnsureDeclarationsAreIndexed(this.model.GetId(@interface).Assembly, cancellationToken);
             foreach (var member in this.model.GetDeclaredMembers(@interface, removedDeclaration.Name))
             {
-                this.AddChange(member, SymbolChangeKind.Modified, path);
+                this.AddChange(member, SymbolChangeKind.Modified, path, true);
             }
         }
     }
@@ -405,11 +405,22 @@ internal sealed class ChangeResolver
         return declaration.ContainerMetadataName == null ? CodeBaseModel.NoNode : this.model.GetDeclaredType(project.Source.AssemblyName, declaration.ContainerMetadataName);
     }
 
-    private void AddChange(int node, SymbolChangeKind kind, string path)
+    private void AddChange(int node, SymbolChangeKind kind, string path, bool isPropagated = false)
     {
-        if (node != CodeBaseModel.NoNode && this.changedNodes.Add(node))
+        if (node == CodeBaseModel.NoNode)
         {
-            this.changes.Add(new ResolvedChange(node, kind, path));
+            return;
+        }
+
+        if (!this.changeIndexesByNode.TryGetValue(node, out var index))
+        {
+            this.changeIndexesByNode.Add(node, this.changes.Count);
+            this.changes.Add(new ResolvedChange(node, kind, path, isPropagated));
+        }
+        else if (!isPropagated && this.changes[index].IsPropagated)
+        {
+            // A node that a removal elsewhere affected has changed itself too, which is what its change is.
+            this.changes[index] = new ResolvedChange(node, kind, path);
         }
     }
 }

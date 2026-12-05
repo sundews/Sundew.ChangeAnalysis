@@ -45,6 +45,16 @@ public sealed record TUnitTreeNodeFilter(string AssemblyName, string Filter)
     }
 
     /// <summary>
+    /// Gets the filter that selects every test of the specified assembly.
+    /// </summary>
+    /// <param name="assemblyName">The name of the assembly, or <c>null</c> for any.</param>
+    /// <returns>The filter, such as <c>/Tests/*/*/*</c>.</returns>
+    public static string GetFilterOfAll(string? assemblyName)
+    {
+        return $"/{assemblyName ?? Any}/{Any}/{Any}/{Any}";
+    }
+
+    /// <summary>
     /// Gets the filter for the specified parts of the path of a test.
     /// </summary>
     /// <param name="assemblyName">The name of the assembly.</param>

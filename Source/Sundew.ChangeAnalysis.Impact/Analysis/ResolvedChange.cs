@@ -13,4 +13,5 @@ namespace Sundew.ChangeAnalysis.Impact.Analysis;
 /// <param name="Node">The node.</param>
 /// <param name="Kind">The way the change affects the symbol of the node.</param>
 /// <param name="FilePath">The path of the changed file.</param>
-internal readonly record struct ResolvedChange(int Node, SymbolChangeKind Kind, string FilePath);
+/// <param name="IsPropagated">A value indicating whether the node did not change itself, and is affected because a member that overrode, hid or implemented it was removed.</param>
+internal readonly record struct ResolvedChange(int Node, SymbolChangeKind Kind, string FilePath, bool IsPropagated = false);

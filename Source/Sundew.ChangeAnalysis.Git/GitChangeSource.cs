@@ -101,7 +101,7 @@ public sealed class GitChangeSource : IChangeSource
             bases.Add(changesOfSelection.Base);
         }
 
-        return R.Success(new ChangeSet(fileChanges.ToValueArray(), bases.ToValueArray()));
+        return R.Success(new ChangeSet(fileChanges.ToValueArray(), bases.ToValueArray()) { RootDirectory = root });
     }
 
     private static async Task<R<string, GitError>> ResolveCommitAsync(GitCommandLine git, string revision, CancellationToken cancellationToken)
