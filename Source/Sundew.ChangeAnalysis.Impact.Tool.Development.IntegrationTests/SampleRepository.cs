@@ -30,6 +30,7 @@ public sealed class SampleRepository : IAsyncInitializer, IAsyncDisposable
     public const string LibraryName = "Shop";
     public const string ReportingName = "Shop.Reporting";
     public const string TestsName = "Shop.Tests";
+    public const string TestingName = "Shop.Testing";
     public const string Configuration = "Debug";
     public const string TargetFramework = "net11.0";
     public const string OtherTargetFramework = "net10.0";
@@ -192,9 +193,84 @@ public sealed class SampleRepository : IAsyncInitializer, IAsyncDisposable
         }
         """;
 
+    private const string TestingProject = """
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <TargetFramework>net11.0</TargetFramework>
+            <Nullable>enable</Nullable>
+          </PropertyGroup>
+          <ItemGroup>
+            <PackageReference Include="TUnit.Core" Version="{0}" />
+            <ProjectReference Include="..\Shop.Reporting\Shop.Reporting.csproj" />
+          </ItemGroup>
+        </Project>
+        """;
+
+    private const string PriceReportTestsBase = """
+        namespace Shop.Testing;
+
+        using System;
+        using Shop.Reporting;
+        using TUnit.Core;
+
+        public abstract class PriceReportTestsBase
+        {
+            [Test]
+            public void GetPriceLine_Then_ResultShouldNotBeEmpty()
+            {
+                if (new PriceReport().GetPriceLine(10, 2).Length == 0)
+                {
+                    throw new InvalidOperationException("The price line is empty.");
+                }
+            }
+        }
+        """;
+
+    private const string SharedPriceChecks = """
+        namespace Shop.Testing;
+
+        using System;
+        using Shop.Reporting;
+
+        public class SharedPriceChecks
+        {
+            public void ChecksPriceLine()
+            {
+                if (new PriceReport().GetPriceLine(10, 2).Length == 0)
+                {
+                    throw new InvalidOperationException("The price line is empty.");
+                }
+            }
+        }
+        """;
+
+    private const string SharedPriceCheckBuilder = """
+        #pragma warning disable TUnitWIP0001
+        namespace Shop.Tests;
+
+        public class SharedPriceCheckBuilder
+        {
+            [DynamicTestBuilder]
+            public void Build(DynamicTestBuilderContext context)
+            {
+                context.AddTest(new DynamicTest<Shop.Testing.SharedPriceChecks> { TestMethod = x => x.ChecksPriceLine() });
+            }
+        }
+        """;
+
+    private const string InheritedPriceReportTests = """
+        namespace Shop.Tests;
+
+        [InheritsTests]
+        public class InheritedPriceReportTests : Shop.Testing.PriceReportTestsBase
+        {
+        }
+        """;
+
     private static readonly UTF8Encoding Utf8 = new(false);
 
     private readonly string directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Sundew.ChangeAnalysis.Impact.Tool", Guid.NewGuid().ToString("N"));
+    private string testFrameworkVersion = string.Empty;
 
     /// <summary>
     /// Gets the path of the repository the way git tells it.
@@ -206,7 +282,7 @@ public sealed class SampleRepository : IAsyncInitializer, IAsyncDisposable
         Directory.CreateDirectory(this.directory);
 
         // The sample must not be affected by build files above the temporary directory.
-        var testFrameworkVersion = typeof(global::TUnit.Core.TestAttribute).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
+        this.testFrameworkVersion = typeof(global::TUnit.Core.TestAttribute).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()!.InformationalVersion.Split('+')[0];
         this.Write("Directory.Build.props", EmptyProject);
         this.Write("Directory.Build.targets", EmptyProject);
         this.Write("Directory.Packages.props", EmptyProject);
@@ -221,7 +297,7 @@ public sealed class SampleRepository : IAsyncInitializer, IAsyncDisposable
         this.Write(RatesPath, Rates);
         this.Write("Shop.Reporting/Shop.Reporting.csproj", ReportingProject);
         this.Write("Shop.Reporting/PriceReport.cs", PriceReport);
-        this.Write("Shop.Tests/Shop.Tests.csproj", string.Format(TestProject, testFrameworkVersion));
+        this.Write("Shop.Tests/Shop.Tests.csproj", string.Format(TestProject, this.testFrameworkVersion));
         this.Write("Shop.Tests/PriceReportTests.cs", PriceReportTests);
         await this.RunAsync("git", "init", "--initial-branch=main").ConfigureAwait(false);
         await this.RunAsync("git", "config", "user.name", "Sundew").ConfigureAwait(false);
@@ -284,6 +360,41 @@ public sealed class SampleRepository : IAsyncInitializer, IAsyncDisposable
     public string GetSamplePluginPath()
     {
         return GetMetadata("SamplePluginPath");
+    }
+
+    /// <summary>
+    /// Runs the tests of the test project that the specified filter selects, the way a runner runs a line of the output of the tool.
+    /// </summary>
+    /// <param name="filter">The tree node filter.</param>
+    /// <returns>The exit code of the test application, which is 8 when the filter selects no test, and what it printed.</returns>
+    public Task<ToolResult> RunTestsAsync(string filter)
+    {
+        return this.RunTestApplicationAsync("--treenode-filter", filter);
+    }
+
+    /// <summary>
+    /// Runs the test application of the test project with the specified arguments.
+    /// </summary>
+    /// <param name="arguments">The arguments of the test application.</param>
+    /// <returns>The exit code of the test application and what it printed.</returns>
+    public Task<ToolResult> RunTestApplicationAsync(params string[] arguments)
+    {
+        return this.StartAsync(this.directory, new Dictionary<string, string?>(), "dotnet", ["exec", this.GetOutputPath(TestsName, TargetFramework, TestsName + ".dll"), .. arguments]);
+    }
+
+    /// <summary>
+    /// Adds a project of test code that the test project references: a base test class whose tests a test class of the test project inherits,
+    /// and a class whose method a dynamic test of the test project runs.
+    /// </summary>
+    public void AddTestingProject()
+    {
+        this.Write($"{TestingName}/{TestingName}.csproj", string.Format(TestingProject, this.testFrameworkVersion));
+        this.Write($"{TestingName}/PriceReportTestsBase.cs", PriceReportTestsBase);
+        this.Write($"{TestingName}/SharedPriceChecks.cs", SharedPriceChecks);
+        this.Write($"{TestsName}/InheritedPriceReportTests.cs", InheritedPriceReportTests);
+        this.Write($"{TestsName}/SharedPriceCheckBuilder.cs", SharedPriceCheckBuilder);
+        var testProjectPath = $"{TestsName}/{TestsName}.csproj";
+        this.Write(testProjectPath, this.Read(testProjectPath).Replace("<ProjectReference Include=\"..\\Shop.Reporting\\Shop.Reporting.csproj\" />", "<ProjectReference Include=\"..\\Shop.Reporting\\Shop.Reporting.csproj\" />\n    <ProjectReference Include=\"..\\Shop.Testing\\Shop.Testing.csproj\" />", StringComparison.Ordinal));
     }
 
     /// <summary>

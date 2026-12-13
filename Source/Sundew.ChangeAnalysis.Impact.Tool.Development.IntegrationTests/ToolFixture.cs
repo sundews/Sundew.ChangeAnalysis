@@ -28,11 +28,13 @@ public class ToolFixture(SampleRepository repository)
 {
     private const string PriceTest = "Shop.Tests.PriceReportTests.GetPriceLine_Then_ResultShouldContainPriceTimesQuantity";
     private const string TaxTest = "Shop.Tests.PriceReportTests.GetTaxLine_Then_ResultShouldContainAQuarterOfThePrice";
+    private const string FilterOfEveryTest = "/*/*/*/*";
     private const string PriceTestNode = "/Shop.Tests/Shop.Tests/PriceReportTests/GetPriceLine_Then_ResultShouldContainPriceTimesQuantity";
     private const string TaxTestNode = "/Shop.Tests/Shop.Tests/PriceReportTests/GetTaxLine_Then_ResultShouldContainAQuarterOfThePrice";
     private const string AssembliesOption = "--assemblies";
     private const string SinceOption = "--since";
     private const string ResultOption = "--result";
+    private const string ResponseFileOption = "--response-file";
     private const string RepositoryOption = "--repository";
     private const string EntryPointsOption = "--entry-points";
     private const string PluginsOption = "--plugins";
@@ -42,6 +44,10 @@ public class ToolFixture(SampleRepository repository)
 
     // The output directory is not part of the repository, so the file is not a change.
     private string ResultFilePath => repository.GetOutputPath(SampleRepository.TestsName, SampleRepository.TargetFramework, "impact.json");
+
+    private string ResponseFilePath => repository.GetOutputPath(SampleRepository.TestsName, SampleRepository.TargetFramework, "impacted.rsp");
+
+    private string DiscoveredTestsPath => repository.GetOutputPath(SampleRepository.TestsName, SampleRepository.TargetFramework, "tests.json");
 
     [Test]
     public async Task RunTool_When_ImplementationChanged_Then_OutputShouldBeTheTestThatReachesItsInterface()
@@ -186,7 +192,7 @@ public class ToolFixture(SampleRepository repository)
             result.OutputLines.Should().BeEquivalentTo(PriceTestNode, TaxTestNode);
 
             // What changed is read from the texts of the file, since the assembly does not say what the file declares.
-            inNamespace.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            inNamespace.OutputLines.Should().Equal(FilterOfEveryTest);
             inNamespace.Error.Should().Contain("because Shop.SeasonalDiscountPolicy.Apply changed, which the namespace rule 'Shop.SeasonalDiscountPolicy' given with --impact-all matches.");
             inOtherNamespace.OutputLines.Should().BeEquivalentTo(PriceTestNode, TaxTestNode);
         }
@@ -237,14 +243,14 @@ public class ToolFixture(SampleRepository repository)
             var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath);
 
             result.ExitCode.Should().Be(0, result.Error);
-            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
-            result.Error.Should().Contain("Impact analysis: all 2 tests of Shop.Tests are impacted by the changes since HEAD, because README.md matches the path rule 'README.md' of .sia.json.");
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
+            result.Error.Should().Contain("Impact analysis: all tests of Shop.Tests are impacted by the changes since HEAD, because README.md matches the path rule 'README.md' of .sia.json.");
             using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
             var everything = document.RootElement.GetProperty("everything");
             everything.GetProperty("rule").GetString().Should().Be("path:README.md");
             everything.GetProperty("origin").GetString().Should().Be(".sia.json");
             everything.GetProperty("subject").GetString().Should().Be("README.md");
-            document.RootElement.GetProperty("filters").EnumerateArray().Select(x => x.GetString()).Should().Equal("/Shop.Tests/*/*/*");
+            document.RootElement.GetProperty("filters").EnumerateArray().Select(x => x.GetString()).Should().Equal(FilterOfEveryTest);
         }
         finally
         {
@@ -291,8 +297,8 @@ public class ToolFixture(SampleRepository repository)
             result.ExitCode.Should().Be(0, result.Error);
             if (isEverything)
             {
-                result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
-                result.Error.Should().Contain("Impact analysis: all 2 tests of Shop.Tests are impacted").And.Contain("given with --impact-all");
+                result.OutputLines.Should().Equal(FilterOfEveryTest);
+                result.Error.Should().Contain("Impact analysis: all tests of Shop.Tests are impacted").And.Contain("given with --impact-all");
             }
             else
             {
@@ -320,7 +326,7 @@ public class ToolFixture(SampleRepository repository)
             var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Tools");
 
             result.ExitCode.Should().Be(0, result.Error);
-            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
             result.Error.Should().Contain("because Tools/").And.Contain("is a change of the project 'Tools'");
         }
         finally
@@ -350,7 +356,7 @@ public class ToolFixture(SampleRepository repository)
             var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath, "--impact-all", "project:*.Reporting");
 
             result.ExitCode.Should().Be(0, result.Error);
-            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
             result.Error.Should().Contain("because Shop.Reporting/notes.txt is a change of the project 'Shop.Reporting', which the project rule '*.Reporting' given with --impact-all matches.");
             using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
             var everything = document.RootElement.GetProperty("everything");
@@ -376,10 +382,10 @@ public class ToolFixture(SampleRepository repository)
             var withWildcardAbove = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:*hop");
             var inOtherNamespace = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.Reporting");
 
-            inNamespace.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            inNamespace.OutputLines.Should().Equal(FilterOfEveryTest);
             inNamespace.Error.Should().Contain("because Shop.SeasonalDiscountPolicy.Apply changed, which the namespace rule 'Shop' given with --impact-all matches.");
-            withWildcard.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
-            withWildcardAbove.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            withWildcard.OutputLines.Should().Equal(FilterOfEveryTest);
+            withWildcardAbove.OutputLines.Should().Equal(FilterOfEveryTest);
             inOtherNamespace.OutputLines.Should().Equal(PriceTestNode);
         }
         finally
@@ -419,9 +425,9 @@ public class ToolFixture(SampleRepository repository)
             ofInterfaceProject.ExitCode.Should().Be(0, ofInterfaceProject.Error);
             using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
             document.RootElement.GetProperty("affectedSymbols").EnumerateArray().Select(x => x.GetProperty("symbol").GetString()).Should().Contain(x => x!.StartsWith("Shop.IDiscountPolicy.Apply", StringComparison.Ordinal));
-            ofInterfaceProject.OutputLines.Should().NotContain("/Shop.Tests/*/*/*");
-            ofInterface.OutputLines.Should().NotContain("/Shop.Tests/*/*/*");
-            ofOwnProject.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofInterfaceProject.OutputLines.Should().NotContain(FilterOfEveryTest);
+            ofInterface.OutputLines.Should().NotContain(FilterOfEveryTest);
+            ofOwnProject.OutputLines.Should().Equal(FilterOfEveryTest);
             ofOwnProject.Error.Should().Contain("because Shop.Reporting/ReportDiscountPolicy.cs is a change of the project 'Shop.Reporting'");
 
             // When the member of the interface changes too, that is its change, though the removal reached it first.
@@ -429,9 +435,9 @@ public class ToolFixture(SampleRepository repository)
             var ofChangedInterfaceProject = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "project:Shop");
             var ofChangedInterface = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.IDiscountPolicy");
 
-            ofChangedInterfaceProject.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofChangedInterfaceProject.OutputLines.Should().Equal(FilterOfEveryTest);
             ofChangedInterfaceProject.Error.Should().Contain("because Shop/IDiscountPolicy.cs is a change of the project 'Shop'");
-            ofChangedInterface.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofChangedInterface.OutputLines.Should().Equal(FilterOfEveryTest);
             ofChangedInterface.Error.Should().Contain("because Shop.IDiscountPolicy.Apply changed");
         }
         finally
@@ -454,7 +460,7 @@ public class ToolFixture(SampleRepository repository)
             var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
 
             result.ExitCode.Should().Be(0, result.Error);
-            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
         }
         finally
         {
@@ -489,7 +495,7 @@ public class ToolFixture(SampleRepository repository)
             var result = await repository.RunToolInAsync(link, new Dictionary<string, string?>(), AssembliesOption, this.OutputDirectory, RepositoryOption, link, "--impact-all", "path:README.md");
 
             result.ExitCode.Should().Be(0, result.Error);
-            result.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
             result.Error.Should().Contain("because README.md matches the path rule 'README.md'");
         }
         finally
@@ -583,9 +589,9 @@ public class ToolFixture(SampleRepository repository)
             ofOtherProject.Output.Should().BeEmpty();
             ofProjectFileBeside.ExitCode.Should().Be(0, ofProjectFileBeside.Error);
             ofProjectFileBeside.Output.Should().BeEmpty();
-            ofRoot.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofRoot.OutputLines.Should().Equal(FilterOfEveryTest);
             ofRoot.Error.Should().Contain("because notes.txt is a change of the project 'Root'");
-            ofDeleted.OutputLines.Should().Equal("/Shop.Tests/*/*/*");
+            ofDeleted.OutputLines.Should().Equal(FilterOfEveryTest);
             ofDeleted.Error.Should().Contain("is a change of the project 'Tools'");
         }
         finally
@@ -791,6 +797,432 @@ public class ToolFixture(SampleRepository repository)
         {
             Directory.Delete(directory, true);
         }
+    }
+
+    [Test]
+    public async Task RunTool_When_TestsOfTheTestProjectAreDeclaredInAnotherProject_Then_TheyShouldBeImpacted()
+    {
+        const string dynamicTestNode = "/Shop.Testing/Shop.Testing/SharedPriceChecks/ChecksPriceLine";
+        const string inheritedTestNode = "/Shop.Tests/Shop.Tests/InheritedPriceReportTests/GetPriceLine_Then_ResultShouldNotBeEmpty";
+        try
+        {
+            repository.AddTestingProject();
+            await this.CommitAndBuildAsync("Test code of another project");
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath);
+            var dynamicTestRun = await repository.RunTestsAsync(dynamicTestNode);
+            var inheritedTestRun = await repository.RunTestsAsync(inheritedTestNode);
+            var allResult = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.SeasonalDiscountPolicy");
+            var allTestRun = await repository.RunTestsAsync(allResult.OutputLines.FirstOrDefault() ?? string.Empty);
+
+            // The test methods are declared in the other project, but the test project runs them:
+            // an inherited test as one of the test class that inherits it, and a dynamic test as one of its test class, which is in the other project.
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal(dynamicTestNode, inheritedTestNode, PriceTestNode);
+            result.Error.Should().Contain("Impact analysis: 3 of 4 tests of Shop.Tests are impacted");
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            document.RootElement.GetProperty("impactedEntryPoints").EnumerateArray().Select(x => x.GetProperty("assembly").GetString()).Should().AllBe(SampleRepository.TestsName);
+            dynamicTestRun.ExitCode.Should().Be(0, dynamicTestRun.Output + dynamicTestRun.Error);
+            dynamicTestRun.Output.Should().Contain("total: 1");
+            inheritedTestRun.ExitCode.Should().Be(0, inheritedTestRun.Output + inheritedTestRun.Error);
+            inheritedTestRun.Output.Should().Contain("total: 1");
+
+            // When every test is impacted, the filter of the test project would not select the dynamic test, whose filter is that of the other project.
+            allResult.OutputLines.Should().Equal(FilterOfEveryTest);
+            allResult.Error.Should().Contain("Impact analysis: all tests of Shop.Tests are impacted");
+            allTestRun.Output.Should().Contain("total: 4");
+        }
+        finally
+        {
+            // A build does not remove the assemblies of a project that is no longer referenced.
+            await repository.ResetAsync();
+            foreach (var file in Directory.EnumerateFiles(this.OutputDirectory, SampleRepository.TestingName + ".*"))
+            {
+                File.Delete(file);
+            }
+
+            await repository.BuildAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_OverloadsOfATestMethodAreImpacted_Then_TheirFilterShouldBeWrittenOnce()
+    {
+        const string overloadsNode = "/Shop.Tests/Shop.Tests/OverloadTests/GetPriceLine";
+        try
+        {
+            repository.Write("Shop.Tests/OverloadTests.cs", """
+                namespace Shop.Tests;
+
+                using Shop.Reporting;
+
+                public class OverloadTests
+                {
+                    [Test]
+                    public void GetPriceLine()
+                    {
+                        this.GetPriceLine(1);
+                    }
+
+                    [Test]
+                    [Arguments(2)]
+                    public void GetPriceLine(int quantity)
+                    {
+                        _ = new PriceReport().GetPriceLine(10, quantity);
+                    }
+                }
+                """);
+            await this.CommitAndBuildAsync("Overloads");
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
+            var testRun = await repository.RunTestsAsync(overloadsNode);
+
+            // A filter selects the tests of both overloads, so running it once runs them all.
+            result.OutputLines.Should().Equal(overloadsNode, PriceTestNode);
+            result.Error.Should().Contain("Impact analysis: 3 of 4 tests of Shop.Tests are impacted");
+            testRun.ExitCode.Should().Be(0, testRun.Output + testRun.Error);
+            testRun.Output.Should().Contain("total: 2");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ADynamicTestIsImpacted_Then_OutputShouldBeTheFilterOfTheMethodItRuns()
+    {
+        const string dynamicTestNode = "/Shop.Tests/Shop.Tests/DynamicPriceTests/ChecksPriceLine";
+        try
+        {
+            repository.Write("Shop.Tests/DynamicPriceTests.cs", """
+                #pragma warning disable TUnitWIP0001
+                namespace Shop.Tests;
+
+                using Shop.Reporting;
+
+                public class DynamicPriceTests
+                {
+                    public void ChecksPriceLine(int quantity)
+                    {
+                        _ = new PriceReport().GetPriceLine(10, quantity);
+                    }
+
+                    [DynamicTestBuilder]
+                    public void Build(DynamicTestBuilderContext context)
+                    {
+                        context.AddTest(new DynamicTest<DynamicPriceTests> { TestMethod = x => x.ChecksPriceLine(DynamicTestHelper.Argument<int>()), TestMethodArguments = [2] });
+                    }
+                }
+                """);
+            await this.CommitAndBuildAsync("Dynamic test");
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory);
+            var testRun = await repository.RunTestsAsync(dynamicTestNode);
+
+            // The builder is no test: a filter of its own path would select no test.
+            result.OutputLines.Should().Equal(dynamicTestNode, PriceTestNode);
+            testRun.ExitCode.Should().Be(0, testRun.Output + testRun.Error);
+            testRun.Output.Should().Contain("total: 1");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ADynamicTestBuilderWhoseTestsAreNotFoundIsImpacted_Then_OutputShouldOnlyBeTheFilterOfEveryTest()
+    {
+        try
+        {
+            repository.Write("Shop.Tests/HelpedPriceTests.cs", """
+                #pragma warning disable TUnitWIP0001
+                namespace Shop.Tests;
+
+                using Shop.Reporting;
+
+                public class HelpedPriceTests
+                {
+                    public void ChecksPriceLine()
+                    {
+                        _ = new PriceReport().GetPriceLine(10, 2);
+                    }
+
+                    [DynamicTestBuilder]
+                    public void Build(DynamicTestBuilderContext context)
+                    {
+                        Add(context);
+                    }
+
+                    private static void Add(DynamicTestBuilderContext context)
+                    {
+                        context.AddTest(new DynamicTest<HelpedPriceTests> { TestMethod = x => x.ChecksPriceLine() });
+                    }
+                }
+                """);
+            await this.CommitAndBuildAsync("Helped dynamic test");
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResultOption, this.ResultFilePath);
+            var testRun = await repository.RunTestsAsync(FilterOfEveryTest);
+
+            // The builder could add any test, so its filter selects every test, and the filter of the other impacted test would run that test twice.
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
+            result.Error.Should().Contain("Impact analysis: 2 of 3 tests of Shop.Tests are impacted");
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            document.RootElement.GetProperty("filters").EnumerateArray().Select(x => x.GetString()).Should().Equal(FilterOfEveryTest);
+
+            // The tax test of the sample formats the tax with the culture of the machine, so whether the tests pass is not checked, only that the filter selects all of them.
+            testRun.Output.Should().Contain("total: 3");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_AResponseFileIsGiven_Then_ItShouldRunTheImpactedTestsInOneRun()
+    {
+        try
+        {
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResponseFileOption, this.ResponseFilePath);
+            var testRun = await repository.RunTestApplicationAsync("@" + this.ResponseFilePath);
+
+            result.ExitCode.Should().Be(0, result.Error);
+            File.ReadAllLines(this.ResponseFilePath).Should().Equal("--treenode-filter", PriceTestNode);
+            testRun.ExitCode.Should().Be(0, testRun.Output + testRun.Error);
+            testRun.Output.Should().Contain("total: 1");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_NoTestIsImpacted_Then_TheResponseFileShouldRunNoTestAndSucceed()
+    {
+        var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, ResponseFileOption, this.ResponseFilePath);
+        var responseFile = File.ReadAllLines(this.ResponseFilePath);
+        var testRun = await repository.RunTestApplicationAsync("@" + this.ResponseFilePath);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.OutputLines.Should().BeEmpty();
+        responseFile.Should().Equal("--treenode-filter", "/-/-/-/-", "--ignore-exit-code", "8");
+        testRun.ExitCode.Should().Be(0, testRun.Output + testRun.Error);
+        testRun.Output.Should().Contain("total: 0");
+    }
+
+    [Test]
+    public async Task RunTool_When_TheDiscoveredTestsAreGiven_Then_TheResponseFileShouldSelectEachVariationOfTheImpactedTests()
+    {
+        try
+        {
+            repository.Write("Shop.Tests/ParameterizedPriceTests.cs", """
+                namespace Shop.Tests;
+
+                using Shop.Reporting;
+
+                public class ParameterizedPriceTests
+                {
+                    [Test]
+                    [Arguments(1)]
+                    [Arguments(2)]
+                    public void GetPriceLine(int quantity)
+                    {
+                        _ = new PriceReport().GetPriceLine(10, quantity);
+                    }
+                }
+                """);
+            await this.CommitAndBuildAsync("Parameterized test");
+            var discovery = await repository.RunTestApplicationAsync("--list-tests", "json");
+            await File.WriteAllTextAsync(this.DiscoveredTestsPath, discovery.Output);
+            repository.ChangeDiscountPolicy();
+            await repository.BuildAsync();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, EntryPointsOption, "tunit#" + this.DiscoveredTestsPath, ResponseFileOption, this.ResponseFilePath);
+            var testRun = await repository.RunTestApplicationAsync("@" + this.ResponseFilePath);
+
+            // A test with arguments is a test for each row of them, each with its own identifier, and each of them is run.
+            discovery.ExitCode.Should().Be(0, discovery.Output + discovery.Error);
+            result.ExitCode.Should().Be(0, result.Error);
+            var responseFile = File.ReadAllLines(this.ResponseFilePath);
+            responseFile[0].Should().Be("--filter-uid");
+            responseFile.Skip(1).Should().HaveCount(3).And.Contain(x => x.Contains("ParameterizedPriceTests", StringComparison.Ordinal));
+            testRun.ExitCode.Should().Be(0, testRun.Output + testRun.Error);
+            testRun.Output.Should().Contain("total: 3");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ARuleMatches_Then_ToolShouldStopBeforeTheAnalysisAndTheResponseFileShouldRunEveryTest()
+    {
+        try
+        {
+            repository.ChangeDiscountPolicy();
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "path:**", ResultOption, this.ResultFilePath, ResponseFileOption, this.ResponseFilePath);
+            var testRun = await repository.RunTestApplicationAsync("@" + this.ResponseFilePath);
+
+            // The rule is checked before the assemblies are loaded, so the result has no entry points.
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().Equal(FilterOfEveryTest);
+            result.Error.Should().Contain("Impact analysis: all tests of Shop.Tests are impacted by the changes since HEAD, because Shop/SeasonalDiscountPolicy.cs matches the path rule '**' given with --impact-all.");
+            using var document = JsonDocument.Parse(File.ReadAllText(this.ResultFilePath));
+            document.RootElement.GetProperty("entryPoints").ValueKind.Should().Be(JsonValueKind.Null);
+            document.RootElement.GetProperty("filters").EnumerateArray().Select(x => x.GetString()).Should().Equal(FilterOfEveryTest);
+            File.ReadAllLines(this.ResponseFilePath).Should().Equal("--treenode-filter", FilterOfEveryTest);
+
+            // The tax test of the sample formats the tax with the culture of the machine, so whether the tests pass is not checked, only that the run selects all of them.
+            testRun.Output.Should().Contain("total: 2");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_TheResponseFileAndTheDiscoveredTestsAreInTheRepository_Then_TheyShouldNotBeChanges()
+    {
+        try
+        {
+            var discoveredTestsPath = repository.GetPath("tests.json");
+            var responseFilePath = repository.GetPath("impacted.rsp");
+            var discovery = await repository.RunTestApplicationAsync("--list-tests", "json");
+            await File.WriteAllTextAsync(discoveredTestsPath, discovery.Output);
+            await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, EntryPointsOption, "tunit#" + discoveredTestsPath, ResponseFileOption, responseFilePath);
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, EntryPointsOption, "tunit#" + discoveredTestsPath, ResponseFileOption, responseFilePath, "--impact-all", "unanalyzed");
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().BeEmpty();
+            result.Error.Should().Contain("0 of").And.NotContain("warning");
+            File.ReadAllLines(responseFilePath).Should().Equal("--treenode-filter", "/-/-/-/-", "--ignore-exit-code", "8");
+        }
+        finally
+        {
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_TheRunFails_Then_TheFilesOfAnEarlierRunShouldBeDeleted()
+    {
+        await File.WriteAllTextAsync(this.ResponseFilePath, "--treenode-filter\n/*/*/*/*");
+
+        var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, SinceOption, "not-a-revision", ResponseFileOption, this.ResponseFilePath);
+
+        result.ExitCode.Should().Be(1);
+        File.Exists(this.ResponseFilePath).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task RunTool_When_APluginThatTakesNoValueIsGivenOne_Then_ToolShouldFail()
+    {
+        var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, PluginsOption, repository.GetSamplePluginPath(), EntryPointsOption, "names#value");
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("--entry-points names#value: The entry point plugin takes no value, but 'value' was given.");
+    }
+
+    [Test]
+    public async Task RunTool_When_ThePluginHasNoResponseFile_Then_ToolShouldFailBeforeItWritesAnything()
+    {
+        var resultFilePath = Path.Combine(this.OutputDirectory, "impact.json");
+
+        var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, PluginsOption, repository.GetSamplePluginPath(), EntryPointsOption, "names", ResultOption, resultFilePath, ResponseFileOption, this.ResponseFilePath);
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("The runner of the entry points of the plugin names has no response file, so --response-file cannot be used.");
+        File.Exists(resultFilePath).Should().BeFalse();
+        File.Exists(this.ResponseFilePath).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task RunTool_When_ARuleMatchesAndTheDirectoryHasNoProjects_Then_ToolShouldFail()
+    {
+        var emptyDirectory = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            repository.ChangeDiscountPolicy();
+
+            var result = await repository.RunToolAsync(AssembliesOption, emptyDirectory, "--impact-all", "path:**");
+
+            result.ExitCode.Should().Be(1);
+            result.OutputLines.Should().BeEmpty();
+        }
+        finally
+        {
+            Directory.Delete(emptyDirectory);
+            await repository.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_ASourceFileThatNoProjectCompilesChanged_Then_ItsDeclarationsShouldNotMatchANamespaceRule()
+    {
+        try
+        {
+            var projectFilePath = SampleRepository.LibraryName + "/" + SampleRepository.LibraryName + ".csproj";
+            const string ProjectEnd = """
+                  <ItemGroup>
+                    <Compile Remove="Snapshots/**" />
+                  </ItemGroup>
+                </Project>
+                """;
+            repository.Write(projectFilePath, repository.Read(projectFilePath).Replace("</Project>", ProjectEnd, StringComparison.Ordinal));
+            await this.CommitAndBuildAsync("Snapshots are not compiled");
+            repository.Write(SampleRepository.LibraryName + "/Snapshots/Report.verified.cs", """
+                namespace Shop.Reporting;
+
+                public class Report
+                {
+                }
+                """);
+
+            var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, "--impact-all", "namespace:Shop.Reporting");
+
+            result.ExitCode.Should().Be(0, result.Error);
+            result.OutputLines.Should().BeEmpty();
+            result.Error.Should().NotContain("all tests");
+        }
+        finally
+        {
+            await this.ResetAsync();
+        }
+    }
+
+    [Test]
+    public async Task RunTool_When_TheFileOfTheDiscoveredTestsDoesNotExist_Then_ToolShouldFail()
+    {
+        var result = await repository.RunToolAsync(AssembliesOption, this.OutputDirectory, EntryPointsOption, "tunit#missing-tests.json");
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("The file of the discovered tests 'missing-tests.json' does not exist.");
+    }
+
+    private async Task CommitAndBuildAsync(string message)
+    {
+        await repository.GitAsync("add", "--all");
+        await repository.GitAsync("commit", "--message", message);
+        await repository.BuildAsync();
     }
 
     private async Task ResetAsync()

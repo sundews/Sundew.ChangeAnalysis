@@ -103,6 +103,24 @@ public static class AssemblyIndexer
     }
 
     /// <summary>
+    /// Finds the project file of an assembly from the source files that its debug information names: the one above most of them.
+    /// </summary>
+    /// <param name="documents">The paths of the source files.</param>
+    /// <returns>The path of the project file, or <c>null</c> when none is found.</returns>
+    public static string? FindProjectFile(ImmutableArray<string> documents)
+    {
+        // An assembly does not say which project it was built from. It is taken to be the one above most of its source files.
+        var projectFilesByDirectory = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        return documents
+            .Where(x => Path.IsPathRooted(x) && !x.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Contains(IntermediateDirectoryName, StringComparer.OrdinalIgnoreCase))
+            .Select(x => FindProjectFile(Path.GetDirectoryName(x), projectFilesByDirectory))
+            .Where(x => x != null)
+            .GroupBy(x => x, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(x => x.Count())
+            .FirstOrDefault()?.Key;
+    }
+
+    /// <summary>
     /// Creates the index of the project that the specified assembly was compiled from, with the debug information that was read for it already.
     /// </summary>
     /// <param name="assemblyFilePath">The full path of the assembly.</param>
@@ -150,19 +168,6 @@ public static class AssemblyIndexer
                 yield return nestedType;
             }
         }
-    }
-
-    private static string? FindProjectFile(ImmutableArray<string> documents)
-    {
-        // An assembly does not say which project it was built from. It is taken to be the one above most of its source files.
-        var projectFilesByDirectory = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
-        return documents
-            .Where(x => Path.IsPathRooted(x) && !x.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Contains(IntermediateDirectoryName, StringComparer.OrdinalIgnoreCase))
-            .Select(x => FindProjectFile(Path.GetDirectoryName(x), projectFilesByDirectory))
-            .Where(x => x != null)
-            .GroupBy(x => x, StringComparer.OrdinalIgnoreCase)
-            .OrderByDescending(x => x.Count())
-            .FirstOrDefault()?.Key;
     }
 
     private static string? FindProjectFile(string? directory, Dictionary<string, string?> projectFilesByDirectory)

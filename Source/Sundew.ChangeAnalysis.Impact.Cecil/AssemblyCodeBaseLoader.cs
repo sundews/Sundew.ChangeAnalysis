@@ -66,7 +66,7 @@ public static class AssemblyCodeBaseLoader
         options ??= AssemblyLoadOptions.Default;
         var isFound = options.Projects.IsEmpty;
         var buildOutput = isFound
-            ? BuildOutputReader.FindProjects(fullPath, options.SourceRoots, options.RootAssemblyName)
+            ? options.BuildOutput ?? BuildOutputReader.FindProjects(fullPath, options.SourceRoots, options.RootAssemblyName)
             : BuildOutputReader.GetProjects(fullPath, options.Projects.Select(x => (x.AssemblyName, x.ProjectFilePath)), options.SourceRoots, options.RootAssemblyName);
         var projects = buildOutput.Projects;
         var rootAssemblyName = buildOutput.RootAssemblyName;

@@ -51,24 +51,7 @@ internal static class ResultWriter
 
         writer.WriteString("since", arguments.Since);
         writer.WriteNumber("entryPoints", entryPoints.Count);
-        if (impactAllMatch != null)
-        {
-            // A rule that a change matched makes every entry point impacted, whatever the analysis found.
-            writer.WriteStartObject("everything");
-            writer.WriteString("rule", impactAllMatch.Rule.ToString());
-            writer.WriteString("origin", impactAllMatch.Rule.Origin);
-            writer.WriteString("subject", impactAllMatch.Subject);
-            if (impactAllMatch.Project != null)
-            {
-                writer.WriteString("project", impactAllMatch.Project);
-            }
-
-            writer.WriteEndObject();
-        }
-        else
-        {
-            writer.WriteNull("everything");
-        }
+        WriteEverything(writer, impactAllMatch);
 
         writer.WriteStartArray("impactedEntryPoints");
         foreach (var impactedEntryPoint in impactedEntryPoints)
@@ -78,10 +61,10 @@ internal static class ResultWriter
 
         writer.WriteEndArray();
 
-        // A runner may take one filter for each run, so these are the runs that run exactly the impacted entry points, or all of them.
-        var filters = impactAllMatch == null
-            ? entryPointPlugin.GetFilters(impactedEntryPoints.Select(x => x.EntryPoint).ToArray())
-            : entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAll ? [filterOfAll] : entryPointPlugin.GetFilters(entryPoints);
+        // A runner may take one filter for each run, so these are the runs that run exactly the impacted entry points, or all of them when a rule matched and the runner has no filter that selects every one.
+        var filters = impactAllMatch != null && entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAssembly
+            ? [filterOfAssembly]
+            : OutputFilters.Get(entryPointPlugin.GetFilters(impactAllMatch == null ? impactedEntryPoints.Select(x => x.EntryPoint).ToArray() : entryPoints), entryPointPlugin, assemblyName);
         writer.WriteStartArray("filters");
         foreach (var filter in filters)
         {
@@ -111,13 +94,66 @@ internal static class ResultWriter
         writer.WriteEndObject();
     }
 
+    /// <summary>
+    /// Writes the result of a rule that a change matched, which the tool finds before it analyzes the changes, so that the result has no entry points, changed declarations and changes it could not analyze.
+    /// </summary>
+    /// <param name="stream">The stream.</param>
+    /// <param name="arguments">The arguments of the tool.</param>
+    /// <param name="assemblyName">The name of the assembly whose entry points are run, or <c>null</c> when it is not known.</param>
+    /// <param name="filterOfAll">The filter that selects every entry point.</param>
+    /// <param name="impactAllMatch">The rule that a change matched.</param>
+    public static void WriteImpactAll(Stream stream, ToolArguments arguments, string? assemblyName, string filterOfAll, ImpactAllMatch impactAllMatch)
+    {
+        using var writer = new Utf8JsonWriter(stream, WriterOptions);
+        writer.WriteStartObject();
+        if (assemblyName != null)
+        {
+            writer.WriteString("assembly", assemblyName);
+        }
+
+        writer.WriteString("since", arguments.Since);
+        writer.WriteNull("entryPoints");
+        WriteEverything(writer, impactAllMatch);
+        writer.WriteStartArray("impactedEntryPoints");
+        writer.WriteEndArray();
+        writer.WriteStartArray("filters");
+        writer.WriteStringValue(filterOfAll);
+        writer.WriteEndArray();
+        writer.WriteStartArray("affectedSymbols");
+        writer.WriteEndArray();
+        writer.WriteStartArray("unanalyzedChanges");
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteEverything(Utf8JsonWriter writer, ImpactAllMatch? impactAllMatch)
+    {
+        if (impactAllMatch == null)
+        {
+            writer.WriteNull("everything");
+            return;
+        }
+
+        // A rule that a change matched makes every entry point impacted, whatever the analysis found.
+        writer.WriteStartObject("everything");
+        writer.WriteString("rule", impactAllMatch.Rule.ToString());
+        writer.WriteString("origin", impactAllMatch.Rule.Origin);
+        writer.WriteString("subject", impactAllMatch.Subject);
+        if (impactAllMatch.Project != null)
+        {
+            writer.WriteString("project", impactAllMatch.Project);
+        }
+
+        writer.WriteEndObject();
+    }
+
     private static void WriteImpactedEntryPoint(Utf8JsonWriter writer, IEntryPointPlugin entryPointPlugin, ImpactedEntryPoint impactedEntryPoint)
     {
         var entryPoint = impactedEntryPoint.EntryPoint;
         writer.WriteStartObject();
         writer.WriteString("name", entryPoint.Name);
         writer.WriteString("kind", entryPoint is GenericEntryPoint genericEntryPoint ? genericEntryPoint.Kind : entryPointPlugin.EntryPointProvider.Kind);
-        writer.WriteString("assembly", entryPoint.Symbol.Assembly);
+        writer.WriteString("assembly", entryPoint.Assembly);
         writer.WriteString("symbol", entryPoint.Symbol.Id);
         writer.WriteString("filter", entryPointPlugin.GetFilter(entryPoint));
 

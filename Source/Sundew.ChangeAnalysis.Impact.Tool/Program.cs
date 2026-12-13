@@ -8,6 +8,7 @@
 namespace Sundew.ChangeAnalysis.Impact.Tool;
 
 using System;
+using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
@@ -17,6 +18,7 @@ using Sundew.Base;
 using Sundew.ChangeAnalysis.BuildOutput;
 using Sundew.ChangeAnalysis.Git;
 using Sundew.ChangeAnalysis.Impact.Cecil;
+using Sundew.ChangeAnalysis.Impact.EntryPoints;
 using Sundew.ChangeAnalysis.Impact.TUnit;
 using Sundew.ChangeAnalysis.ToolHost;
 
@@ -33,6 +35,7 @@ internal static class Program
     private const string WarningCode = "SIA1003";
     private const string SourceFileExtension = ".cs";
     private const int MaximumFilesInMessage = 5;
+    private const string ResponseFileOption = "--response-file";
     private static readonly ToolDiagnostics Diagnostics = new("Sundew.ChangeAnalysis.Impact", Console.Error);
 
     /// <summary>
@@ -66,15 +69,31 @@ internal static class Program
 
     private static async Task<int> RunAsync(ToolArguments arguments, CancellationToken cancellationToken)
     {
+        // A run that fails leaves no file of an earlier run, which a runner would otherwise use as if it were the result of this one.
+        DeleteOutputFile(arguments.ResultFilePath);
+        DeleteOutputFile(arguments.ResponseFilePath);
+
         // The plugins are chosen before anything is loaded, so that a wrong option fails at once.
         if (!PluginCatalog.Create([typeof(GitChangeSourcePlugin).Assembly, typeof(TUnitEntryPointPlugin).Assembly], [PluginKind.ChangeSource, EntryPointPlugins.Kind], arguments.PluginPaths).TryGet(out var catalog, out var catalogError))
         {
             return Fail(catalogError);
         }
 
-        if (!catalog.GetEntryPoints(arguments.EntryPoints, Path.GetFullPath(arguments.AssemblyDirectory)).TryGet(out var entryPointPlugin, out var entryPointError))
+        var (entryPointPluginName, entryPointPluginValue) = arguments.EntryPointPlugin;
+        if (!catalog.GetEntryPoints(entryPointPluginName, Path.GetFullPath(arguments.AssemblyDirectory)).TryGet(out var entryPointPlugin, out var entryPointError))
         {
             return Fail(entryPointError);
+        }
+
+        if (entryPointPluginValue != null && !entryPointPlugin.Create(entryPointPluginValue).TryGet(out entryPointPlugin, out var entryPointValueError))
+        {
+            return Fail($"{ToolArguments.EntryPointsOption} {arguments.EntryPoints}: {entryPointValueError}");
+        }
+
+        var entryPointPluginDescription = entryPointPluginName ?? entryPointPlugin.GetType().Name;
+        if (arguments.ResponseFilePath != null && entryPointPlugin.GetRunOptions(null, []) == null)
+        {
+            return Fail(NoResponseFile(entryPointPluginDescription));
         }
 
         var (scheme, value) = arguments.ChangeSource;
@@ -99,54 +118,90 @@ internal static class Program
         }
 
         ImpactAllRule[] impactAllRules = [.. configurationRules, .. arguments.ImpactAllRules.IsDefault ? [] : arguments.ImpactAllRules];
-        if (!(await LoadAsync(arguments.AssemblyDirectory, entryPointPlugin, rootDirectory, cancellationToken).ConfigureAwait(false)).TryGet(out var codeBase, out var loadError))
-        {
-            return Fail(loadError);
-        }
 
-        // The result file of an earlier run is not a change of the code, wherever it was written.
-        string[] excludedPaths = arguments.ResultFilePath != null ? [arguments.ResultFilePath] : [];
+        // The files the tool writes and the file it is given for the entry points, such as the tests that TUnit discovered, are not changes of the code, wherever they are.
+        string[] excludedPaths = new[] { arguments.ResultFilePath, arguments.ResponseFilePath, entryPointPluginValue != null && File.Exists(entryPointPluginValue) ? entryPointPluginValue : null }.OfType<string>().ToArray();
         var changesResult = await new ExcludingChangeSource(changeSource, excludedPaths).GetChangesAsync(cancellationToken).ConfigureAwait(false);
         if (!changesResult.TryGet(out var changeSet, out var changeSourceError))
         {
             return Fail(changeSourceError.Message);
         }
 
-        var result = await new ImpactAnalyzer(entryPointPlugin.EntryPointProvider).AnalyzeAsync(changeSet, codeBase.CodeBaseIndex, cancellationToken).ConfigureAwait(false);
-        var impactAllMatch = ImpactAllMatcher.Match(impactAllRules, changeSet, result, codeBase.CodeBaseIndex, ruleRootDirectory);
+        // The rules that make every test impacted need the changes and what the build output tells of its projects, but not the analysis, so they are checked before the assemblies are loaded.
+        // When one matches, the filter that selects every test in all assemblies is written, as a test of the assembly may have the path of another one, such as a dynamic test whose class is in a referenced project.
+        var assemblyDirectory = Path.GetFullPath(arguments.AssemblyDirectory);
+        var sourceRoots = GetSourceRoots(rootDirectory);
 
-        // The output directory of a test project has the assemblies of the projects it references too, whose entry points are not the ones that were built.
-        var assemblyName = codeBase.RootAssemblyName;
-        var entryPoints = result.EntryPoints.Where(x => assemblyName == null || x.Symbol.Assembly == assemblyName).ToArray();
-        var impactedEntryPoints = result.ImpactedEntryPoints.Where(x => assemblyName == null || x.EntryPoint.Symbol.Assembly == assemblyName).ToArray();
-        if (arguments.ResultFilePath != null)
+        // The build output is read once, when a rule needs it, and then by the loader. A directory without projects is left to the loader, which fails.
+        BuildOutputProjects? buildOutput = null;
+        BuildOutputProjects GetBuildOutput() => buildOutput ??= BuildOutputReader.FindProjects(assemblyDirectory, sourceRoots);
+        var impactAllMatch = impactAllRules.Length > 0 && Directory.Exists(assemblyDirectory) ? ImpactAllMatcher.Match(impactAllRules, changeSet, () => GetBuildOutput().Projects, ruleRootDirectory) : null;
+        if (impactAllMatch != null && entryPointPlugin.GetFilterOfAll(null) is { } filterOfAll && GetBuildOutput().Projects.Count > 0)
         {
-            var resultFilePath = Path.GetFullPath(arguments.ResultFilePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(resultFilePath)!);
-            await using var stream = new FileStream(resultFilePath, FileMode.Create, FileAccess.Write, FileShare.Read);
-            ResultWriter.Write(stream, arguments, assemblyName, entryPointPlugin, result, entryPoints, impactedEntryPoints, impactAllMatch);
-        }
-
-        var entryPointsOfAssembly = assemblyName == null ? "tests" : $"tests of {assemblyName}";
-        if (impactAllMatch != null)
-        {
-            // Every test is impacted, and the plugin selects them all with one filter when its runner has one.
-            var filters = entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAll ? [filterOfAll] : entryPoints.Select(entryPointPlugin.GetFilter).ToArray();
-            foreach (var filter in filters)
+            var rootAssemblyName = GetBuildOutput().RootAssemblyName;
+            if (arguments.ResultFilePath != null)
             {
-                Console.Out.WriteLine(filter);
+                WriteResult(arguments.ResultFilePath, stream => ResultWriter.WriteImpactAll(stream, arguments, rootAssemblyName, filterOfAll, impactAllMatch));
             }
 
+            if (arguments.ResponseFilePath != null && !WriteResponseFile(arguments.ResponseFilePath, entryPointPlugin.GetRunOptions(null, [])))
+            {
+                return Fail(NoResponseFile(entryPointPluginDescription));
+            }
+
+            Console.Out.WriteLine(filterOfAll);
+            var testsOfAssembly = rootAssemblyName == null ? "tests" : $"tests of {rootAssemblyName}";
+            Console.Error.WriteLine($"Impact analysis: all {testsOfAssembly} are impacted by the changes since {arguments.Since}, because {impactAllMatch.Describe()}.");
+            return Succeeded;
+        }
+
+        if (!(await LoadAsync(assemblyDirectory, entryPointPlugin, sourceRoots, buildOutput, cancellationToken).ConfigureAwait(false)).TryGet(out var codeBase, out var loadError))
+        {
+            return Fail(loadError);
+        }
+
+        var result = await new ImpactAnalyzer(entryPointPlugin.EntryPointProvider).AnalyzeAsync(changeSet, codeBase.CodeBaseIndex, cancellationToken).ConfigureAwait(false);
+
+        // The output directory of a test project has the assemblies of the projects it references too, whose entry points are not the ones that were built.
+        // An entry point is kept by the assembly that runs it, since a test class can inherit its tests from a base class of a referenced project.
+        var assemblyName = codeBase.RootAssemblyName;
+        var entryPoints = result.EntryPoints.Where(x => assemblyName == null || x.Assembly == assemblyName).ToArray();
+        var impactedEntryPoints = result.ImpactedEntryPoints.Where(x => assemblyName == null || x.EntryPoint.Assembly == assemblyName).ToArray();
+
+        // A rule matched, but the runner has no filter that selects every entry point, so the filter of each one is written.
+        IReadOnlyList<EntryPoint>? entryPointsToRun = impactAllMatch == null ? impactedEntryPoints.Select(x => x.EntryPoint).ToArray() : null;
+        if (arguments.ResultFilePath != null)
+        {
+            WriteResult(arguments.ResultFilePath, stream => ResultWriter.Write(stream, arguments, assemblyName, entryPointPlugin, result, entryPoints, impactedEntryPoints, impactAllMatch));
+        }
+
+        RunOptions? runOptions = null;
+        if (arguments.ResponseFilePath != null && !WriteResponseFile(arguments.ResponseFilePath, runOptions = entryPointPlugin.GetRunOptions(entryPointsToRun, entryPoints)))
+        {
+            return Fail(NoResponseFile(entryPointPluginDescription));
+        }
+
+        // A runner without a filter of all assemblies may have one of the assembly.
+        var entryPointsOfAssembly = assemblyName == null ? "tests" : $"tests of {assemblyName}";
+        var filters = entryPointsToRun == null && entryPointPlugin.GetFilterOfAll(assemblyName) is { } filterOfAssembly
+            ? [filterOfAssembly]
+            : OutputFilters.Get((entryPointsToRun ?? entryPoints).Select(entryPointPlugin.GetFilter), entryPointPlugin, assemblyName);
+        foreach (var filter in filters)
+        {
+            Console.Out.WriteLine(filter);
+        }
+
+        if (impactAllMatch != null)
+        {
             Console.Error.WriteLine($"Impact analysis: all {entryPoints.Length} {entryPointsOfAssembly} are impacted by the changes since {arguments.Since}, because {impactAllMatch.Describe()}.");
             return Succeeded;
         }
 
-        foreach (var impactedEntryPoint in impactedEntryPoints)
-        {
-            Console.Out.WriteLine(entryPointPlugin.GetFilter(impactedEntryPoint.EntryPoint));
-        }
-
         Console.Error.WriteLine($"Impact analysis: {impactedEntryPoints.Length} of {entryPoints.Length} {entryPointsOfAssembly} are impacted by the changes since {arguments.Since}.");
+        if (runOptions?.Note is { } note)
+        {
+            Console.Error.WriteLine($"Impact analysis: {note}");
+        }
 
         // A source file that is not one of the projects belongs to a project that the analyzed one does not reference. What other files impact is not known.
         var otherFiles = result.UnanalyzedChanges.Select(x => x.Path).Where(x => !x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -161,11 +216,51 @@ internal static class Program
         return Succeeded;
     }
 
-    private static async Task<R<AssemblyCodeBase, string>> LoadAsync(string assemblyDirectory, IEntryPointPlugin entryPointPlugin, string? rootDirectory, CancellationToken cancellationToken)
+    private static ImmutableArray<SourceRoot> GetSourceRoots(string? rootDirectory)
+    {
+        // A build that is to give the same assemblies wherever it runs writes the root of the repository as a fixed path. Paths that do not start with it are not touched.
+        return rootDirectory == null ? ImmutableArray<SourceRoot>.Empty : [SourceRoot.ForRepository(rootDirectory)];
+    }
+
+    private static void WriteResult(string resultFilePath, Action<Stream> write)
+    {
+        var fullPath = Path.GetFullPath(resultFilePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        using var stream = new FileStream(fullPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+        write(stream);
+    }
+
+    private static bool WriteResponseFile(string responseFilePath, RunOptions? runOptions)
+    {
+        if (runOptions == null)
+        {
+            return false;
+        }
+
+        // A response file has an argument on each line, and one with spaces, such as the identifier of a test with parameters, in quotes.
+        var fullPath = Path.GetFullPath(responseFilePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        File.WriteAllLines(fullPath, runOptions.Arguments.Select(x => x.Any(char.IsWhiteSpace) ? $"\"{x}\"" : x));
+        return true;
+    }
+
+    private static string NoResponseFile(string entryPointPlugin)
+    {
+        return $"The runner of the entry points of the plugin {entryPointPlugin} has no response file, so {ResponseFileOption} cannot be used.";
+    }
+
+    private static void DeleteOutputFile(string? path)
+    {
+        if (path != null && File.Exists(path))
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static async Task<R<AssemblyCodeBase, string>> LoadAsync(string assemblyDirectory, IEntryPointPlugin entryPointPlugin, ImmutableArray<SourceRoot> sourceRoots, BuildOutputProjects? buildOutput, CancellationToken cancellationToken)
     {
         // The projects, the one that was built and their project files are found from the assemblies and the dependencies file of the test project.
-        // A build that is to give the same assemblies wherever it runs writes the root of the repository as a fixed path. Paths that do not start with it are not touched.
-        var options = new AssemblyLoadOptions { SourceRoots = rootDirectory == null ? ImmutableArray<SourceRoot>.Empty : [SourceRoot.ForRepository(rootDirectory)] };
+        var options = new AssemblyLoadOptions { SourceRoots = sourceRoots, BuildOutput = buildOutput };
         var loadResult = await AssemblyCodeBaseLoader.LoadAsync(assemblyDirectory, [entryPointPlugin.AssemblyEntryPointProvider], options, cancellationToken).ConfigureAwait(false);
         if (!loadResult.TryGet(out var codeBase, out var loadError))
         {

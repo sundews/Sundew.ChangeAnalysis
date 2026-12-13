@@ -15,12 +15,15 @@ namespace Sundew.ChangeAnalysis.Impact.TUnit;
 using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Linq;
+using Sundew.Base;
 using Sundew.ChangeAnalysis.Impact.Cecil;
 using Sundew.ChangeAnalysis.Impact.EntryPoints;
 
 /// <summary>
 /// TUnit tests as the entry points of the <c>sia</c> tool, chosen with <c>--entry-points tunit</c> or by TUnit.Core being among the assemblies.
 /// Each test is written as its tree node path, which selects it when it is passed to the test application as <c>--treenode-filter</c>.
+/// With <c>--entry-points tunit#tests.json</c>, the tests that the test application discovered with <c>--list-tests json</c> are read from the file,
+/// and the response file selects each impacted test by its identifier, with every variation of it.
 /// </summary>
 public sealed class TUnitEntryPointPlugin : IEntryPointPlugin
 {
@@ -33,6 +36,25 @@ public sealed class TUnitEntryPointPlugin : IEntryPointPlugin
     /// The assembly that every TUnit test project has.
     /// </summary>
     public const string FrameworkAssemblyName = "TUnit.Core";
+
+    private readonly ImmutableArray<TUnitDiscoveredTest>? discoveredTests;
+
+    /// <summary>
+    /// Initializes a new instance of the <see cref="TUnitEntryPointPlugin"/> class, which does not know the tests that the test application discovers.
+    /// </summary>
+    public TUnitEntryPointPlugin()
+    {
+    }
+
+    private TUnitEntryPointPlugin(ImmutableArray<TUnitDiscoveredTest> discoveredTests)
+    {
+        this.discoveredTests = discoveredTests;
+    }
+
+    /// <summary>
+    /// Gets the tests that the test application discovered, or <c>null</c> when they were not given.
+    /// </summary>
+    public ImmutableArray<TUnitDiscoveredTest>? DiscoveredTests => this.discoveredTests;
 
     /// <inheritdoc/>
     public IAssemblyEntryPointProvider AssemblyEntryPointProvider { get; } = new TUnitAssemblyEntryPointProvider();
@@ -57,5 +79,27 @@ public sealed class TUnitEntryPointPlugin : IEntryPointPlugin
     public string? GetFilterOfAll(string? assemblyName)
     {
         return TUnitTreeNodeFilter.GetFilterOfAll(assemblyName);
+    }
+
+    /// <summary>
+    /// Creates the plugin for the file of the tests that the test application discovered with <c>--list-tests json</c>.
+    /// </summary>
+    /// <param name="value">The path of the file.</param>
+    /// <returns>The plugin, or what is wrong with the file.</returns>
+    public R<IEntryPointPlugin, string> Create(string value)
+    {
+        if (!TUnitDiscoveredTest.Read(value).TryGet(out var discoveredTests, out var error))
+        {
+            return R.Error(error);
+        }
+
+        IEntryPointPlugin plugin = new TUnitEntryPointPlugin(discoveredTests);
+        return R.Success(plugin);
+    }
+
+    /// <inheritdoc/>
+    public RunOptions? GetRunOptions(IReadOnlyList<EntryPoint>? impactedEntryPoints, IReadOnlyList<EntryPoint> entryPoints)
+    {
+        return TUnitRunOptions.Get(impactedEntryPoints, entryPoints, this.discoveredTests);
     }
 }

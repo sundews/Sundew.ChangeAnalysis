@@ -14,6 +14,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using Mono.Cecil;
+using Mono.Cecil.Cil;
 using Sundew.ChangeAnalysis.Impact.Cecil;
 
 /// <summary>
@@ -31,11 +32,24 @@ public sealed class TUnitAssemblyEntryPointProvider : IAssemblyEntryPointProvide
     private const string InheritsTestsAttributeName = "InheritsTestsAttribute";
     private const string MethodDataSourceAttributeName = "MethodDataSourceAttribute";
     private const string DataSourceAttributeInterfaceName = "IDataSourceAttribute";
+    private const string DynamicTestBuilderAttributeName = "DynamicTestBuilderAttribute";
+    private const string DynamicTestTypeName = "DynamicTest";
+    private const string TestMethodSetterName = "set_TestMethod";
+    private const string ExpressionTypeFullName = "System.Linq.Expressions.Expression";
+    private const string ExpressionNamespace = "System.Linq.Expressions";
+    private const string ExpressionParameterMethodName = "Parameter";
+    private const string ExpressionLambdaMethodName = "Lambda";
+    private const char CompilerGeneratedNamePrefix = '<';
+    private const string CompilerServicesNamespace = "System.Runtime.CompilerServices";
+    private const string AsyncStateMachineAttributeName = "AsyncStateMachineAttribute";
+    private const string IteratorStateMachineAttributeName = "IteratorStateMachineAttribute";
+    private const string MoveNextMethodName = "MoveNext";
     private const string TestHookTypeName = "Test";
     private const string ClassHookTypeName = "Class";
     private const string AssemblyHookTypeName = "Assembly";
     private const string ObjectTypeName = "System.Object";
     private const char ArityPrefix = '`';
+    private static readonly string[] FrameworkAssemblyNames = ["System", "Microsoft", "mscorlib", "netstandard", "TUnit"];
 
     private enum HookScope
     {
@@ -92,7 +106,18 @@ public sealed class TUnitAssemblyEntryPointProvider : IAssemblyEntryPointProvide
             var className = GetClassName(type);
             foreach (var testMethod in testMethods)
             {
-                var name = @namespace.Length == 0 ? $"{className}.{testMethod.Name}" : $"{@namespace}.{className}.{testMethod.Name}";
+                // A dynamic test builder is no test. It adds the tests it creates, which are those of the methods that their expressions call.
+                if (HasAttribute(testMethod, DynamicTestBuilderAttributeName))
+                {
+                    foreach (var dynamicTest in GetDynamicTests(assembly, type, testMethod, @namespace, className, assemblyHooks))
+                    {
+                        yield return dynamicTest;
+                    }
+
+                    continue;
+                }
+
+                var name = GetName(@namespace, className, testMethod.Name);
                 var dependencies = classDependencies
                     .Concat(GetNamedDataSources(testMethod, type))
                     .Concat(testMethod.Parameters.SelectMany(x => GetNamedDataSources(x, type)))
@@ -106,6 +131,225 @@ public sealed class TUnitAssemblyEntryPointProvider : IAssemblyEntryPointProvide
     private static bool ReferencesTUnit(ModuleDefinition module)
     {
         return module.AssemblyReferences.Any(x => x.Name == CoreAssemblyName);
+    }
+
+    private static string GetName(string @namespace, string className, string methodName)
+    {
+        return @namespace.Length == 0 ? $"{className}.{methodName}" : $"{@namespace}.{className}.{methodName}";
+    }
+
+    private static IEnumerable<AssemblyEntryPoint> GetDynamicTests(AssemblyDefinition assembly, TypeDefinition builderClass, MethodDefinition builder, string builderNamespace, string builderClassName, IReadOnlyList<IMemberDefinition> assemblyHooks)
+    {
+        // A dynamic test runs the method that the expression of its TestMethod calls on the instance of its test class T, the type argument of DynamicTest<T>.
+        // The expression is built right before it is set: its parameter is created first, and then the method it calls is loaded by its token, before the methods of its arguments.
+        var dynamicTests = new List<(TypeDefinition TestClass, MethodDefinition Method)>();
+        var isComplete = true;
+        foreach (var body in GetBuilderBodies(builder))
+        {
+            var hasParameter = false;
+            MethodReference? calledMethod = null;
+            Instruction? previous = null;
+            foreach (var instruction in body.Instructions)
+            {
+                switch (instruction.Operand)
+                {
+                    case MethodReference { Name: ExpressionParameterMethodName } method when IsCall(instruction) && method.DeclaringType.FullName == ExpressionTypeFullName:
+                        hasParameter = true;
+                        break;
+                    case MethodReference method when instruction.OpCode == OpCodes.Ldtoken && hasParameter && calledMethod == null:
+                        calledMethod = method;
+                        break;
+                    case MethodReference { Name: TestMethodSetterName, DeclaringType: GenericInstanceType { GenericArguments: [var testClassReference] } dynamicTestType } when IsCall(instruction) && IsTUnitType(dynamicTestType, DynamicTestTypeName):
+                        var testClass = TryResolve(testClassReference);
+                        var testMethod = calledMethod is { HasThis: true } ? TryResolve(calledMethod) : null;
+                        if (previous?.Operand is MethodReference { Name: ExpressionLambdaMethodName } lambda
+                            && lambda.DeclaringType.FullName == ExpressionTypeFullName
+                            && testClass != null
+                            && testMethod is { IsConstructor: false, IsSpecialName: false }
+                            && GetHierarchy(testClass).Any(x => IsSameType(x, testMethod.DeclaringType)))
+                        {
+                            dynamicTests.Add((testClass, testMethod));
+                        }
+                        else
+                        {
+                            isComplete = false;
+                        }
+
+                        hasParameter = false;
+                        calledMethod = null;
+                        break;
+                    case MemberReference member when instruction.OpCode != OpCodes.Ldtoken && CanAddTests(member) && !IsCompilerGenerated(member) && !IsFrameworkAssembly(GetAssemblyName(member.DeclaringType)):
+                        // Code of the code base that the builder uses, such as a method it gives its context, a factory of tests or a field that holds an expression, can add tests that are not found here.
+                        // What the expressions of the tests use is loaded by its token, and is not counted.
+                        isComplete = false;
+                        break;
+                }
+
+                previous = instruction;
+            }
+        }
+
+        foreach (var (testClass, method) in dynamicTests.DistinctBy(x => (x.TestClass, x.Method)))
+        {
+            // A change of the builder or of its class can change what the test is run with. A test class of another project is that of its assembly in the filter, and the test project still runs it.
+            var @namespace = GetNamespace(testClass);
+            var className = GetClassName(testClass);
+            var testClassAssemblyName = testClass.Module.Assembly.Name.Name;
+            var dependencies = GetClassDependencies(testClass).Concat(GetClassDependencies(builderClass)).Concat(assemblyHooks).Append(builder).Distinct().ToImmutableArray();
+            string[] values = testClassAssemblyName == assembly.Name.Name
+                ? [testClassAssemblyName, @namespace, className, method.Name]
+                : [testClassAssemblyName, @namespace, className, method.Name, assembly.Name.Name];
+            yield return new AssemblyEntryPoint(GetName(@namespace, className, method.Name), [.. values], method, dependencies);
+        }
+
+        if (!isComplete || dynamicTests.Count == 0)
+        {
+            // Tests of the builder that are not found could be any tests the test project runs, so the builder stands for all of them.
+            var dependencies = GetClassDependencies(builderClass).Concat(assemblyHooks).Distinct().ToImmutableArray();
+            yield return new AssemblyEntryPoint(
+                GetName(builderNamespace, builderClassName, builder.Name),
+                [TUnitTreeNodeFilter.Any, string.Empty, TUnitTreeNodeFilter.Any, TUnitTreeNodeFilter.Any, assembly.Name.Name],
+                builder,
+                dependencies);
+        }
+    }
+
+    private static bool IsCall(Instruction instruction)
+    {
+        return instruction.OpCode == OpCodes.Call || instruction.OpCode == OpCodes.Callvirt || instruction.OpCode == OpCodes.Newobj;
+    }
+
+    private static bool CanAddTests(MemberReference member)
+    {
+        // A member can add tests when it is given the context of the builder or gives a test, an expression or the context, also in a delegate, an array or a collection.
+        return member switch
+        {
+            MethodReference method => InvolvesTests(method.ReturnType) || method.Parameters.Any(x => InvolvesTests(x.ParameterType)),
+            FieldReference field => InvolvesTests(field.FieldType),
+            _ => false,
+        };
+    }
+
+    private static bool InvolvesTests(TypeReference type)
+    {
+        return type switch
+        {
+            GenericInstanceType genericType => InvolvesTests(genericType.ElementType) || genericType.GenericArguments.Any(InvolvesTests),
+            TypeSpecification typeSpecification => InvolvesTests(typeSpecification.ElementType),
+            _ => (type.Namespace == CoreNamespace && GetName(type).Contains(DynamicTestTypeName, StringComparison.Ordinal)) || type.Namespace == ExpressionNamespace,
+        };
+    }
+
+    private static bool IsFrameworkAssembly(string assemblyName)
+    {
+        return FrameworkAssemblyNames.Any(x => assemblyName == x || assemblyName.StartsWith(x + '.', StringComparison.Ordinal));
+    }
+
+    private static string GetAssemblyName(TypeReference type)
+    {
+        return type.Scope switch
+        {
+            ModuleDefinition module => module.Assembly.Name.Name,
+            AssemblyNameReference assemblyName => assemblyName.Name,
+            var scope => scope?.Name ?? string.Empty,
+        };
+    }
+
+    private static bool IsCompilerGenerated(MemberReference member)
+    {
+        // The compiler names the methods of lambdas and local functions, the fields of their closures, and the types that hold them, with names that C# cannot declare.
+        if (member.Name.StartsWith(CompilerGeneratedNamePrefix))
+        {
+            return true;
+        }
+
+        for (var type = member.DeclaringType; type != null; type = type.DeclaringType)
+        {
+            if (type.Name.StartsWith(CompilerGeneratedNamePrefix))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static IEnumerable<MethodBody> GetBuilderBodies(MethodDefinition builder)
+    {
+        // The code of the builder is also in the methods of its lambdas and local functions, and in those of the state machines of async and iterator methods.
+        var methods = new Stack<MethodDefinition>([builder]);
+        var visited = new HashSet<MethodDefinition>();
+        while (methods.Count > 0)
+        {
+            var method = methods.Pop();
+            if (!visited.Add(method))
+            {
+                continue;
+            }
+
+            foreach (var stateMachine in GetStateMachines(method))
+            {
+                methods.Push(stateMachine);
+            }
+
+            if (!method.HasBody)
+            {
+                continue;
+            }
+
+            yield return method.Body;
+            foreach (var instruction in method.Body.Instructions)
+            {
+                if (instruction.Operand is MethodReference reference && IsCompilerGenerated(reference) && IsDeclaredIn(reference, builder.DeclaringType) && TryResolve(reference) is { } generatedMethod)
+                {
+                    methods.Push(generatedMethod);
+                }
+            }
+        }
+    }
+
+    private static IEnumerable<MethodDefinition> GetStateMachines(MethodDefinition method)
+    {
+        foreach (var attribute in method.CustomAttributes)
+        {
+            if (attribute.AttributeType.Namespace == CompilerServicesNamespace
+                && attribute.AttributeType.Name is AsyncStateMachineAttributeName or IteratorStateMachineAttributeName
+                && attribute.ConstructorArguments is [{ Value: TypeReference stateMachineReference }]
+                && TryResolve(stateMachineReference)?.Methods.FirstOrDefault(x => x.Name == MoveNextMethodName) is { } moveNext)
+            {
+                yield return moveNext;
+            }
+        }
+    }
+
+    private static bool IsDeclaredIn(MethodReference method, TypeDefinition type)
+    {
+        for (var current = method.DeclaringType; current != null; current = current.DeclaringType)
+        {
+            if (current.FullName == type.FullName && current.Scope.Name == type.Scope.Name)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsSameType(TypeDefinition type, TypeDefinition otherType)
+    {
+        return type == otherType || (type.FullName == otherType.FullName && type.Module.Assembly.Name.Name == otherType.Module.Assembly.Name.Name);
+    }
+
+    private static MethodDefinition? TryResolve(MethodReference method)
+    {
+        try
+        {
+            return method as MethodDefinition ?? method.Resolve();
+        }
+        catch (Exception exception) when (exception is AssemblyResolutionException or IOException or BadImageFormatException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static TypeDefinition? TryResolve(TypeReference? type)

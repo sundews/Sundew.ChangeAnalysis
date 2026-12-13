@@ -518,4 +518,327 @@ public class TUnitEntryPointProviderFixture
 
         result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal(expectedTests);
     }
+
+    [Test]
+    public void Analyze_When_ClassInheritsTestsOfABaseClassOfAnotherProject_Then_TheTestsShouldBeRunByTheAssemblyOfTheClass()
+    {
+        var testee = new TUnitCodeBase()
+            .AddProject(
+                "Shop.Testing",
+                [],
+                true,
+                ("RepositoryTests.cs", """
+                    public abstract class RepositoryTests
+                    {
+                        [Test]
+                        public void Saves()
+                        {
+                            Console.WriteLine("save");
+                        }
+                    }
+                    """))
+            .AddProject(TUnitCodeBase.TestsName, ["Shop.Testing"], true, (TUnitCodeBase.TestsFileName, "[InheritsTests] public class SqlRepositoryTests : RepositoryTests { }"));
+
+        var result = testee.Analyze(testee.Modified("Shop.Testing", "RepositoryTests.cs", was: "\"saved\"", now: "\"save\""));
+
+        // The test method is declared by the base class, but the test is one of the class that inherits it, which its assembly runs.
+        var test = result.EntryPoints.OfType<TUnitTest>().Should().ContainSingle().Subject;
+        test.Name.Should().Be("SqlRepositoryTests.Saves");
+        test.Symbol.Assembly.Should().Be("Shop.Testing");
+        test.Assembly.Should().Be(TUnitCodeBase.TestsName);
+        test.TreeNodeFilter.Should().Be("/Shop.Tests/*/SqlRepositoryTests/Saves");
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Assembly).Should().Equal(TUnitCodeBase.TestsName);
+    }
+
+    [Test]
+    [Arguments("TestMethodArguments = [3]", "TestMethodArguments = [2]", new[] { "Shop.Tests.OrderTests.Places", "Shop.Tests.Shipping.Ships" })]
+    [Arguments("Console.WriteLine(\"kind\");", "Console.WriteLine(kind);", new[] { "Shop.Tests.OrderTests.Places", "Shop.Tests.Shipping.Ships" })]
+    [Arguments("Console.WriteLine(\"help\");", "Console.WriteLine(\"helps\");", new[] { "Shop.Tests.OrderTests.Places", "Shop.Tests.Shipping.Ships" })]
+    public void Analyze_When_ADynamicTestBuilderAddsTests_Then_TheTestsShouldBeTheMethodsItsExpressionsCall(string was, string now, string[] expectedTests)
+    {
+        var result = TUnitCodeBase.Analyze(
+            """
+            #pragma warning disable TUnitWIP0001
+            namespace Shop.Tests;
+
+            public class OrderTests
+            {
+                public void Places(int quantity)
+                {
+                    Console.WriteLine(quantity);
+                }
+
+                public void Helps()
+                {
+                    Console.WriteLine("helps");
+                }
+
+                [DynamicTestBuilder]
+                public void Build(DynamicTestBuilderContext context)
+                {
+                    this.Helps();
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places(1), TestMethodArguments = [1] });
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places(2), TestMethodArguments = [2] });
+                    context.AddTest(new DynamicTest<Shipping> { TestMethod = x => x.Ships(DynamicTestHelper.Argument<string>()), TestMethodArguments = ["parcel"] });
+                }
+            }
+
+            public class Shipping
+            {
+                public void Ships(string kind)
+                {
+                    Console.WriteLine(kind);
+                }
+            }
+            """,
+            was,
+            now);
+
+        // The builder is no test. Its tests are run by the paths of the methods they call, and a change of the builder impacts them.
+        // The builder references the methods of all its tests, so a change of what one of them reaches impacts every test of the builder.
+        result.EntryPoints.OfType<TUnitTest>().Select(x => x.TreeNodeFilter).Should().Equal("/Shop.Tests/Shop.Tests/OrderTests/Places", "/Shop.Tests/Shop.Tests/Shipping/Ships");
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal(expectedTests);
+    }
+
+    [Test]
+    public void Analyze_When_ADynamicTestBuilderIsAsync_Then_TheTestsShouldBeFoundInItsStateMachine()
+    {
+        var result = TUnitCodeBase.Analyze(
+            """
+            #pragma warning disable TUnitWIP0001
+            public class OrderTests
+            {
+                public void Places()
+                {
+                    Console.WriteLine("place");
+                }
+
+                [DynamicTestBuilder]
+                public async Task Build(DynamicTestBuilderContext context)
+                {
+                    await Task.Yield();
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places() });
+                }
+            }
+            """,
+            was: "\"placed\"",
+            now: "\"place\"");
+
+        result.EntryPoints.Select(x => x.Name).Should().Equal("OrderTests.Places");
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal("OrderTests.Places");
+    }
+
+    [Test]
+    public void Analyze_When_TheTestsOfADynamicTestBuilderAreNotFound_Then_TheBuilderShouldStandForEveryTestOfTheTestProject()
+    {
+        var result = TUnitCodeBase.Analyze(
+            """
+            #pragma warning disable TUnitWIP0001
+            namespace Shop.Tests;
+
+            public class OrderTests
+            {
+                public void Places()
+                {
+                }
+
+                [DynamicTestBuilder]
+                public void Build(DynamicTestBuilderContext context)
+                {
+                    Add(context);
+                }
+
+                private static void Add(DynamicTestBuilderContext context)
+                {
+                    Console.WriteLine("add");
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places() });
+                }
+            }
+            """,
+            was: "\"added\"",
+            now: "\"add\"");
+
+        // The builder creates its tests in another method, which is given the context of the builder and is not followed.
+        var test = result.EntryPoints.OfType<TUnitTest>().Should().ContainSingle().Subject;
+        test.Name.Should().Be("Shop.Tests.OrderTests.Build");
+        test.TreeNodeFilter.Should().Be("/*/*/*/*");
+        test.Assembly.Should().Be(TUnitCodeBase.TestsName);
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal("Shop.Tests.OrderTests.Build");
+    }
+
+    [Test]
+    public void Analyze_When_TheExpressionOfADynamicTestCallsMembersInItsArguments_Then_OnlyTheMethodItCallsShouldBeATest()
+    {
+        var result = TUnitCodeBase.Analyze(
+            """
+            #pragma warning disable TUnitWIP0001
+            public abstract class RepositoryTests
+            {
+                public int Count => 2;
+
+                public int GetCount()
+                {
+                    return 1;
+                }
+
+                public void Saves(int count)
+                {
+                    Console.WriteLine("save");
+                }
+
+                public void Loads(int count)
+                {
+                }
+            }
+
+            public class SqlRepositoryTests : RepositoryTests
+            {
+                [DynamicTestBuilder]
+                public void Build(DynamicTestBuilderContext context)
+                {
+                    context.AddTest(new DynamicTest<SqlRepositoryTests> { TestMethod = x => x.Saves(x.GetCount()) });
+                    context.AddTest(new DynamicTest<MemoryRepositoryTests> { TestMethod = x => x.Loads(x.Count) });
+                }
+            }
+
+            public class MemoryRepositoryTests : RepositoryTests
+            {
+            }
+            """,
+            was: "\"saved\"",
+            now: "\"save\"");
+
+        // Each dynamic test is a test of its own class, and of the method that its expression calls itself.
+        result.EntryPoints.OfType<TUnitTest>().Select(x => x.TreeNodeFilter).Should().Equal("/Shop.Tests/*/MemoryRepositoryTests/Loads", "/Shop.Tests/*/SqlRepositoryTests/Saves");
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal("MemoryRepositoryTests.Loads", "SqlRepositoryTests.Saves");
+    }
+
+    [Test]
+    public void Analyze_When_ADynamicTestBuilderCreatesTestsInLambdasAndLocalFunctions_Then_TheyShouldBeFound()
+    {
+        var result = TUnitCodeBase.Analyze(
+            """
+            #pragma warning disable TUnitWIP0001
+            public class OrderTests
+            {
+                public void Places(int quantity)
+                {
+                    Console.WriteLine("place");
+                }
+
+                public void Ships()
+                {
+                }
+
+                [DynamicTestBuilder]
+                public void Build(DynamicTestBuilderContext context)
+                {
+                    new List<int> { 1, 2 }.ForEach(quantity => context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places(quantity) }));
+                    AddShipping();
+
+                    void AddShipping()
+                    {
+                        context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Ships() });
+                    }
+                }
+            }
+            """,
+            was: "\"placed\"",
+            now: "\"place\"");
+
+        result.EntryPoints.Select(x => x.Name).Should().Equal("OrderTests.Places", "OrderTests.Ships");
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal("OrderTests.Places", "OrderTests.Ships");
+    }
+
+    [Test]
+    [Arguments("Add(context);", "Shop.Tests.OrderTests.Build")]
+    [Arguments("context.AddTest(new DynamicTest<OrderTests> { TestMethod = Shipping });", "Shop.Tests.OrderTests.Build")]
+    [Arguments("context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => Console.WriteLine(x) });", "Shop.Tests.OrderTests.Build")]
+    [Arguments("new Adder(context);", "Shop.Tests.OrderTests.Build")]
+    [Arguments("Action<DynamicTestBuilderContext> add = Add; add(context);", "Shop.Tests.OrderTests.Build")]
+    [Arguments("context.AddTest(Create());", "Shop.Tests.OrderTests.Build")]
+    [Arguments("AddShipping<OrderTests>(); void AddShipping<TTests>() where TTests : OrderTests => context.AddTest(new DynamicTest<TTests> { TestMethod = x => x.Ships() });", "Shop.Tests.OrderTests.Build")]
+    [Arguments("context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Ships() });", null)]
+    [Arguments("Enumerable.Range(1, 2).ToList().ForEach(_ => context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Ships() }));", null)]
+    public void Analyze_When_SomeTestsOfADynamicTestBuilderAreNotFound_Then_TheBuilderShouldAlsoStandForEveryTestOfTheTestProject(string addition, string? expectedBuilder)
+    {
+        var result = TUnitCodeBase.Create(
+            $$"""
+            #pragma warning disable TUnitWIP0001
+            namespace Shop.Tests;
+
+            using System.Linq.Expressions;
+
+            public class OrderTests
+            {
+                private static readonly Expression<Action<OrderTests>> Shipping = x => x.Ships();
+
+                public void Places()
+                {
+                }
+
+                public void Ships()
+                {
+                }
+
+                [DynamicTestBuilder]
+                public void Build(DynamicTestBuilderContext context)
+                {
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Places() });
+                    {{addition}}
+                }
+
+                private static void Add(DynamicTestBuilderContext context)
+                {
+                    context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Ships() });
+                }
+
+                private static DynamicTest<OrderTests> Create()
+                {
+                    return new DynamicTest<OrderTests> { TestMethod = x => x.Ships() };
+                }
+
+                private sealed class Adder
+                {
+                    public Adder(DynamicTestBuilderContext context)
+                    {
+                        context.AddTest(new DynamicTest<OrderTests> { TestMethod = x => x.Ships() });
+                    }
+                }
+            }
+            """).Analyze();
+
+        // Code of the code base that the builder uses can create tests, and a test class that is a type parameter can be any class, so the builder stands for every test too. Code of .NET does not.
+        string[] expectedTests = expectedBuilder == null ? ["Shop.Tests.OrderTests.Places", "Shop.Tests.OrderTests.Ships"] : [expectedBuilder, "Shop.Tests.OrderTests.Places"];
+        result.EntryPoints.Select(x => x.Name).Should().Equal(expectedTests);
+    }
+
+    [Test]
+    public void Analyze_When_TheTestClassOfADynamicTestIsInAnotherProject_Then_ItsFilterShouldBeThatOfItsAssemblyAndTheTestProjectShouldRunIt()
+    {
+        var testee = new TUnitCodeBase()
+            .AddProject("Shop.Testing", [], true, ("Shipping.cs", "namespace Shop.Testing; public class Shipping { public void Ships() { Console.WriteLine(\"ship\"); } }"))
+            .AddProject(
+                TUnitCodeBase.TestsName,
+                ["Shop.Testing"],
+                true,
+                (TUnitCodeBase.TestsFileName, """
+                    #pragma warning disable TUnitWIP0001
+                    public class OrderTests
+                    {
+                        [DynamicTestBuilder]
+                        public void Build(DynamicTestBuilderContext context)
+                        {
+                            context.AddTest(new DynamicTest<Shop.Testing.Shipping> { TestMethod = x => x.Ships() });
+                        }
+                    }
+                    """));
+
+        var result = testee.Analyze(testee.Modified("Shop.Testing", "Shipping.cs", was: "\"shipped\"", now: "\"ship\""));
+
+        var test = result.EntryPoints.OfType<TUnitTest>().Should().ContainSingle().Subject;
+        test.TreeNodeFilter.Should().Be("/Shop.Testing/Shop.Testing/Shipping/Ships");
+        test.Assembly.Should().Be(TUnitCodeBase.TestsName);
+        result.ImpactedEntryPoints.Select(x => x.EntryPoint.Name).Should().Equal("Shop.Testing.Shipping.Ships");
+    }
 }

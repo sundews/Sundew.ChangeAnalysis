@@ -52,7 +52,7 @@ dotnet tool install --global Sundew.ChangeAnalysis.Impact.Tool
 ```
 
 ```
-sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] [--entry-points <name>] [--plugins <paths>] [--result <file>] [--impact-all <rule>] [--no-config]
+sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] [--entry-points <name>[#<value>]] [--plugins <paths>] [--result <file>] [--response-file <file>] [--impact-all <rule>] [--no-config]
 ```
 
 | Option | |
@@ -60,13 +60,14 @@ sia --assemblies <directory> [--repository <path>] [--since [<source>#]<value>] 
 | `--assemblies` | The output directory of a test project after it was built: its assemblies and their debug information. Required. |
 | `--repository` | A path inside the repository. Default: the current directory. |
 | `--since` | What the changes are relative to. For git, the default source, a commit: a hash, a branch or a tag, also written `git#origin/main`, or one of the forms `commit:` and `tag:`, see [What the changes are](#what-the-changes-are). Default: `HEAD`, which gives what is not committed. |
-| `--entry-points` | The plugin that finds the tests, such as `tunit`. Default: the one whose test framework is among the assemblies. |
+| `--entry-points` | The plugin that finds the tests, such as `tunit`, and what it is given after a `#`. Default: the one whose test framework is among the assemblies. `tunit#tests.json` gives the tests that the test application discovered, see [Running the impacted tests](#running-the-impacted-tests). |
 | `--plugins` | Plugin assemblies, or directories whose assemblies are read, separated by `;`. Can be given more than once. See [Plugins](#plugins). |
 | `--result` | Also writes the result to this file as JSON: why each test is impacted, the changed declarations and the filters to run the tests. The file is never counted as a change. |
+| `--response-file` | Also writes the options that run the impacted tests in one run to this file, for the test application's `@<file>`. The file is never counted as a change. See [Running the impacted tests](#running-the-impacted-tests). |
 | `--impact-all` | A rule that makes every test impacted when a change matches it, besides those of `.sia.json`: `path:<glob>`, `project:<name or path>`, `namespace:<name>` or `unanalyzed`. Can be given more than once. See [When everything is impacted](#when-everything-is-impacted). |
 | `--no-config` | The rules of the `.sia.json` file at the root of the repository are not read. |
 
-The impacted tests go to the standard output, one on each line as the filter that selects it, for TUnit its tree node path, and nothing else does. A summary and the warnings go to the standard error:
+The impacted tests go to the standard output, one on each line as the filter that selects it, for TUnit its tree node path, and nothing else does. Tests that share a filter, such as the overloads of a test method, share a line, and a filter that selects every test is written alone. A summary and the warnings go to the standard error:
 
 ```
 Impact analysis: 1 of 2 tests of Shop.Tests are impacted by the changes since origin/main.
@@ -118,20 +119,54 @@ Rules say which changes make every test impacted. They are kept in a `.sia.json`
 | --- | --- | --- |
 | `paths` | a changed file, on either side of a rename, matches a glob relative to the root of the repository, such as `.editorconfig` or `eng/**`: `**` stands for any directories, `*` for any characters but `/`, and `?` for one of them. Without a root from the change source, `.sia.json` is read from `--repository` and the globs are relative to it | `path:eng/**` |
 | `projects` | a file of the project changes: a file that it compiles, its project file, or a file in its directory outside `bin` and `obj` that no project below it has. A member of the project that only a change in another project affects, such as one that a removed override overrode, does not count. A project is named by its assembly, its project file, such as `Shop.csproj`, or the path of its project file relative to the root. A pattern with `*` or `?` names every project that matches it: in a name, such as `Shop.*` or `*.Tests`, `*` stands for any characters; with a `/` it is a glob of the paths of project files, as in `paths`, such as `src/**/*.csproj` | `project:Sundew.Base.Primitives` |
-| `namespaces` | a declaration changes whose qualified name is in the namespace or below it, and not a member that only a removal elsewhere affected; in the name, `*` stands for any characters, so `*.Reflection` matches `Sundew.Base.Reflection.TypeHelper.Get`. For a project without debug information, the changed declarations are read from the texts of the changed file | `namespace:Sundew.Base.Reflection` |
+| `namespaces` | a declaration changes whose qualified name is in the namespace or below it; in the name, `*` stands for any characters, so `*.Reflection` matches `Sundew.Base.Reflection.TypeHelper.Get`. The changed declarations are read from the old and new texts of each changed source file of a project, parsed with the language version and the symbols that its debug information names | `namespace:Sundew.Base.Reflection` |
 | `unanalyzed` | a file changes that is not a C# source, whose impact is not known | `unanalyzed` |
 
-When a change matches a rule, the standard output is the one filter that selects every test, for TUnit `/Shop.Tests/*/*/*`, and the standard error says which rule and which change:
+The rules are checked first, from the changes and what the build output tells: the projects, their project files, and the source files and parse options that their debug information names.
+Rules of paths need only the changes, so they are checked before the build output is read, and the others after it, each in the order they are given.
+So when a change matches a rule, the tool stops before it loads and indexes the assemblies, which is most of its time after getting the changes.
+When the directory has no projects, the tool fails as it does without rules.
+The standard output is then the one filter that selects every test in all assemblies, for TUnit `/*/*/*/*`, as a test of the project may have the path of a referenced project, such as a dynamic test whose class is there. The standard error says which rule and which change:
 
 ```
-Impact analysis: all 2 tests of Shop.Tests are impacted by the changes since origin/main, because Source/Directory.Build.props matches the path rule 'Source/Directory.Build.props' of .sia.json.
+Impact analysis: all tests of Shop.Tests are impacted by the changes since origin/main, because Source/Directory.Build.props matches the path rule 'Source/Directory.Build.props' of .sia.json.
 ```
 
-The result file then has `everything`, with the rule, where it was given and what matched it, and `filters` is the filter that selects every test. Without a `.sia.json` file and `--impact-all`, nothing makes every test impacted.
-An entry point plugin gives the filter that selects every test with `IEntryPointPlugin.GetFilterOfAll`; for one that does not, the filter of each test is written.
+The result file then has `everything`, with the rule, where it was given and what matched it, `filters` is the filter that selects every test, and `entryPoints` is `null`, as the tests were not found. Without a `.sia.json` file and `--impact-all`, nothing makes every test impacted.
+An entry point plugin gives the filter that selects every test with `IEntryPointPlugin.GetFilterOfAll`; for one that does not, the tool loads the assemblies and writes the filter of each test.
 
 ### Running the impacted tests
-A TUnit test project is an application that takes one `--treenode-filter`, so each listed test can be run on its own:
+A TUnit test project is an application that takes one `--treenode-filter`, and a filter selects tests of one class exactly.
+`--response-file` writes the options that run the impacted tests in one run, which the test application reads with `@<file>`, so the runner does the same whatever is impacted:
+
+```powershell
+sia --assemblies Source/Shop.Tests/bin/Debug/net11.0 --since origin/main --response-file impacted.rsp
+dotnet Source/Shop.Tests/bin/Debug/net11.0/Shop.Tests.dll @impacted.rsp
+```
+
+| Impacted | The response file |
+| --- | --- |
+| Tests of one class | `--treenode-filter` and the filter that selects exactly them. |
+| Tests of several classes | `--treenode-filter` and a filter of the names of their assemblies, namespaces, classes and methods, such as `/Shop.Tests/Shop.Tests/(OrderTests\|ShippingTests)/(Places\|Ships)`, which also selects their methods in the other classes. The standard error says so. |
+| Every test | `--treenode-filter /*/*/*/*`, which runs what a run without a filter runs. |
+| No test | `--treenode-filter /-/-/-/-` and `--ignore-exit-code 8`: the run selects no test and succeeds, where the test application otherwise fails with exit code 8. |
+
+The tests that the test application discovers make the run exact. Its option `--list-tests json` writes them, each variation of a test with arguments as a test of its own, and `--entry-points tunit#<file>` gives them to the tool:
+
+```powershell
+dotnet Source/Shop.Tests/bin/Debug/net11.0/Shop.Tests.dll --list-tests json > tests.json
+sia --assemblies Source/Shop.Tests/bin/Debug/net11.0 --since origin/main --entry-points tunit#tests.json --response-file impacted.rsp
+dotnet Source/Shop.Tests/bin/Debug/net11.0/Shop.Tests.dll @impacted.rsp
+```
+
+The response file then has `--filter-uid` and the identifier of each variation of each impacted test, in quotes when it has spaces.
+When an impacted test is not among the discovered tests, the file comes from another build, so the tests are selected by their names as without it, and the standard error names the test. The file is never counted as a change.
+A discovered test is one of a test that the analysis found when it has the same namespace, class and method, without the arguments and the arity of the class. Overloads of a test method share their variations.
+A discovered test that the analysis does not know, such as one that a test source registers, could be impacted by any change, so it is always run, and the standard error names it. An `[Explicit]` test is not run by its identifier.
+Discovering runs the code of the test project that creates its tests, such as data sources, so the file must come from the build that the tool analyzes. Without a response file, the file changes nothing.
+The tool deletes the files of `--result` and `--response-file` before it starts, so a run that fails leaves none, and `@impacted.rsp` fails instead of running what an earlier run selected. A plugin whose runner has no response file fails at once with `--response-file`.
+
+Each line of the standard output can also be run on its own:
 
 ```powershell
 $tests = sia --assemblies Source/Shop.Tests/bin/Debug/net11.0 --since origin/main
@@ -183,8 +218,9 @@ A changed file that is not a C# source, such as `Directory.Build.props` or a dat
 }
 ```
 
-* `impactedEntryPoints`: the impacted tests, each with the `filter` that is its line of the output and the `path` that leads from it to a change.
-* `filters`: the fewest filters that together select the impacted tests, one for each run. For TUnit that is one for each test class, because a filter cannot select tests of two classes.
+* `impactedEntryPoints`: the impacted tests, each with the `filter` that selects it and the `path` that leads from it to a change.
+* `entryPoints`: the number of tests of the project, or `null` when a rule made every test impacted and the tests were not found.
+* `filters`: the fewest filters that together select the impacted tests, one for each run. For TUnit that is one for each test class, because a filter cannot select tests of two classes, or only the filter that selects every test when an impacted test has it.
 * `affectedSymbols`: the classes, methods and other members that the changes affect directly.
 * `unanalyzedChanges`: the changed files that are not sources of the test project or of the projects it references, see [What is not analyzed](#what-is-not-analyzed).
 
@@ -195,7 +231,7 @@ A changed file that is not a C# source, such as `Directory.Build.props` or a dat
 | Option | Chooses |
 | --- | --- |
 | `--since <scheme>#<value>` | The change source whose scheme comes before the first `#`, which is given the rest. A value without `#` is a git revision; a git revision that has a `#` is written `git#feature#1`. |
-| `--entry-points <name>` | The entry point plugin. Without it, the plugin whose framework assembly is in the `--assemblies` directory, such as `TUnit.Core.dll` for `tunit`. When none or more than one applies, the tool fails and asks for one, because each line of the output is a filter of the runner of one kind of test. |
+| `--entry-points <name>[#<value>]` | The entry point plugin, and what it is given after the first `#`, such as `tunit#tests.json`. A plugin that takes nothing fails when it is given a value. Without a name, as in `#tests.json`, the plugin whose framework assembly is in the `--assemblies` directory, such as `TUnit.Core.dll` for `tunit`. When none or more than one applies, the tool fails and asks for one, because each line of the output is a filter of the runner of one kind of test. |
 
 ```powershell
 sia --assemblies Source/Shop.Tests/bin/Debug/net11.0 --plugins tools/sia-plugins --since svn#1234 --entry-points tunit
@@ -212,7 +248,7 @@ A plugin is a class library for .NET 10 that references `Sundew.ChangeAnalysis` 
 ```
 
 * `IChangeSourcePlugin.Create(value, path)` creates the `IChangeSource` from what follows the `#` and from `--repository`, and `GetRootDirectory(path)` gives the root of the repository, which a build server writes as `/_/`.
-* `IEntryPointPlugin` pairs an `IAssemblyEntryPointProvider` with the `IEntryPointProvider` of the same kind (see [Extending](#extending)), and gives the filter that runs an entry point (`GetFilter`) and the fewest filters that run several (`GetFilters`).
+* `IEntryPointPlugin` pairs an `IAssemblyEntryPointProvider` with the `IEntryPointProvider` of the same kind (see [Extending](#extending)), and gives the filter that runs an entry point (`GetFilter`), the fewest filters that run several (`GetFilters`), the filter that runs all (`GetFilterOfAll`), and the options of one run for `--response-file` (`GetRunOptions`). `Create` makes the plugin for the value after the `#` of `--entry-points`.
   The third argument of `EntryPointPlugin` is the assembly whose presence among the assemblies makes the plugin apply.
 
 **What runs.** A plugin runs with the rights of the tool, so `--plugins` must only name assemblies that you would run yourself:
@@ -691,7 +727,14 @@ An entry point is impacted when its symbol is, or when something its provider sa
 * The hooks that run before and after the test: `[Before]` and `[After]` of the test class and its base classes, those of the assembly, and `[BeforeEvery]` and `[AfterEvery]`, also of referenced projects.
 * The data sources that are named by a string, such as `[MethodDataSource("Orders")]`, and the properties TUnit injects.
 
-A test that a class inherits through `[InheritsTests]` is a test of that class. A test method with several sets of arguments is one test.
+A test that a class inherits through `[InheritsTests]` is a test of that class, also when the base class is in another project. A test method with several sets of arguments is one test.
+
+A `[DynamicTestBuilder]` method is no test. Each `DynamicTest<T>` it creates, also in its lambdas and local functions, is a test of the method that the expression of its `TestMethod` calls on `T`, such as `Places` for `x => x.Places(1)`.
+Its filter is the tree node path of that method in `T`, with the assembly of `T` when that is a referenced project. The tests depend on the builder and its class too.
+As the builder references the methods of all its tests, a change of what one of them reaches impacts every test of the builder.
+When a test of a builder may not be found that way, the builder also stands for every test of the test project: when the expression is not a call on `T` written in place, when `T` is a type parameter,
+or when the builder uses code that is not of .NET or TUnit outside the expressions, such as a method it gives its context, a factory of tests or a field, as that code can create tests too.
+Its line is then `/*/*/*/*`, which is written alone, as it selects the tests of the other lines too.
 
 ## What is not analyzed
 The analysis is conservative where it can be, and reports what it cannot relate to the code:

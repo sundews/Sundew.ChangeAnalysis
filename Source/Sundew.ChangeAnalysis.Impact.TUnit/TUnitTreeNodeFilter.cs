@@ -20,7 +20,10 @@ using System.Linq;
 /// <param name="Filter">The filter.</param>
 public sealed record TUnitTreeNodeFilter(string AssemblyName, string Filter)
 {
-    private const string Any = "*";
+    /// <summary>
+    /// The part of a filter that matches any name.
+    /// </summary>
+    internal const string Any = "*";
     private const string Or = "|";
 
     /// <summary>
@@ -45,6 +48,20 @@ public sealed record TUnitTreeNodeFilter(string AssemblyName, string Filter)
     }
 
     /// <summary>
+    /// Creates the filter that selects the specified tests in one run: the filter of the assemblies, namespaces, classes and methods of any of them, which also selects their methods in the other classes.
+    /// </summary>
+    /// <param name="tests">The tests.</param>
+    /// <returns>The filter.</returns>
+    public static string Combine(IReadOnlyCollection<TUnitTest> tests)
+    {
+        return GetFilter(
+            CombineNames(tests.Select(x => x.AssemblyName)),
+            CombineNames(tests.Select(x => x.Namespace.Length == 0 ? Any : x.Namespace)),
+            CombineNames(tests.Select(x => x.ClassName)),
+            CombineNames(tests.Select(x => x.MethodName)));
+    }
+
+    /// <summary>
     /// Gets the filter that selects every test of the specified assembly.
     /// </summary>
     /// <param name="assemblyName">The name of the assembly, or <c>null</c> for any.</param>
@@ -65,5 +82,11 @@ public sealed record TUnitTreeNodeFilter(string AssemblyName, string Filter)
     internal static string GetFilter(string assemblyName, string @namespace, string className, string methods)
     {
         return $"/{assemblyName}/{(@namespace.Length == 0 ? Any : @namespace)}/{className}/{methods}";
+    }
+
+    private static string CombineNames(IEnumerable<string> names)
+    {
+        var distinctNames = names.Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        return distinctNames.Contains(Any) ? Any : distinctNames.Length == 1 ? distinctNames[0] : $"({string.Join(Or, distinctNames)})";
     }
 }

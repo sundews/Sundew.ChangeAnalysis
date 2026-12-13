@@ -15,9 +15,10 @@ using System.Linq;
 using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.CodeAnalysis.CSharp;
+using Sundew.ChangeAnalysis.BuildOutput;
 using Sundew.ChangeAnalysis.Changes;
 using Sundew.ChangeAnalysis.Declarations;
-using Sundew.ChangeAnalysis.Impact.Indexing;
+using Sundew.ChangeAnalysis.Impact.Cecil;
 
 /// <summary>
 /// Finds the first rule that a change matches, which makes every test impacted.
@@ -27,7 +28,6 @@ internal static class ImpactAllMatcher
     private const string SourceFileExtension = ".cs";
     private const string ProjectFileExtension = ".csproj";
     private const string CurrentDirectoryPrefix = "./";
-    private const string AssemblyIdPrefix = "A:";
     private const string GitDirectoryName = ".git";
     private const char Separator = '/';
     private static readonly string[] OutputDirectoryNames = ["bin", "obj"];
@@ -37,23 +37,24 @@ internal static class ImpactAllMatcher
     private static readonly StringComparison PathComparison = IsCaseInsensitive ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     /// <summary>
-    /// Finds the first of the rules, in the order they are given, that the changes match.
+    /// Finds the first of the rules that the changes match: the rules of paths first, and then the others, each in the order they are given.
+    /// It needs the changes and what the build output tells of its projects, and not the analysis, so that the tool can stop before it loads the assemblies.
     /// </summary>
     /// <param name="rules">The rules.</param>
     /// <param name="changeSet">The changes.</param>
-    /// <param name="result">The result of the analysis of the changes, which has the changed declarations and the changes it could not analyze.</param>
-    /// <param name="codeBaseIndex">The index of the projects of the code base.</param>
+    /// <param name="getProjects">Gets the projects of the build output: their assemblies, project files and the source files and parse options that their debug information names. Only rules of projects, namespaces and unanalyzed changes need them.</param>
     /// <param name="rootDirectory">The root directory of the repository, which the paths of the rules are relative to, or <c>null</c> when it is not known.</param>
     /// <returns>The rule and what matched it, or <c>null</c> when no rule matches.</returns>
-    public static ImpactAllMatch? Match(IReadOnlyList<ImpactAllRule> rules, ChangeSet changeSet, ImpactAnalysisResult result, CodeBaseIndex codeBaseIndex, string? rootDirectory)
+    public static ImpactAllMatch? Match(IReadOnlyList<ImpactAllRule> rules, ChangeSet changeSet, Func<IReadOnlyList<BuildOutputProject>> getProjects, string? rootDirectory)
     {
         if (rules.Count == 0)
         {
             return null;
         }
 
-        var context = new MatchContext(changeSet, result, codeBaseIndex, rootDirectory);
-        foreach (var rule in rules)
+        // Rules of paths need only the changes, so they are checked first, and the build output is only read when another rule is checked.
+        var context = new MatchContext(changeSet, getProjects, rootDirectory);
+        foreach (var rule in rules.Where(x => x.Kind == ImpactAllRuleKind.Path).Concat(rules.Where(x => x.Kind != ImpactAllRuleKind.Path)))
         {
             var match = rule.Kind switch
             {
@@ -144,20 +145,6 @@ internal static class ImpactAllMatcher
                 return path;
             }
         }
-    }
-
-    private static string? GetQualifiedName(string documentationCommentId)
-    {
-        // A documentation comment id is a kind, a colon and the qualified name, followed by the parameters of a member. An assembly is no declaration.
-        if (documentationCommentId.Length < 3 || documentationCommentId[1] != ':' || documentationCommentId[0] == 'A')
-        {
-            return null;
-        }
-
-        var name = documentationCommentId[2..];
-        var parameters = name.IndexOf('(', StringComparison.Ordinal);
-        name = parameters < 0 ? name : name[..parameters];
-        return RemoveArity(name);
     }
 
     private static string RemoveArity(string name)
@@ -277,11 +264,11 @@ internal static class ImpactAllMatcher
         return current;
     }
 
-    private static CSharpParseOptions GetParseOptions(ProjectIndex? index)
+    private static CSharpParseOptions GetParseOptions(DebugInformation? debugInformation)
     {
-        // The file is parsed the way its project parses it, as far as the index tells.
-        var languageVersion = index != null && LanguageVersionFacts.TryParse(index.LanguageVersion, out var parsedLanguageVersion) ? parsedLanguageVersion : LanguageVersion.Preview;
-        return CSharpParseOptions.Default.WithLanguageVersion(languageVersion).WithPreprocessorSymbols(index?.PreprocessorSymbols ?? []);
+        // The file is parsed the way its project parses it, as far as its debug information tells.
+        var languageVersion = debugInformation != null && LanguageVersionFacts.TryParse(debugInformation.LanguageVersion, out var parsedLanguageVersion) ? parsedLanguageVersion : LanguageVersion.Preview;
+        return CSharpParseOptions.Default.WithLanguageVersion(languageVersion).WithPreprocessorSymbols(debugInformation?.PreprocessorSymbols ?? []);
     }
 
     private static IEnumerable<string> GetChangedDeclarationNames(string? oldText, string text, CSharpParseOptions parseOptions)
@@ -300,24 +287,22 @@ internal static class ImpactAllMatcher
         }
     }
 
-    private sealed record ProjectInfo(string? AssemblyName, string? ProjectFilePath, string? Directory, HashSet<string> Files, ProjectIndex? Index);
+    private sealed record ProjectInfo(string? AssemblyName, string? ProjectFilePath, string? Directory, HashSet<string> Files, DebugInformation? DebugInformation);
 
     private sealed class MatchContext
     {
         private readonly ChangeSet changeSet;
-        private readonly ImpactAnalysisResult result;
         private readonly string? root;
         private readonly string[] otherRootSpellings;
         private readonly List<string> changedPaths;
-        private readonly List<ProjectInfo> projects;
-        private readonly HashSet<string> projectDirectories;
+        private readonly Lazy<List<ProjectInfo>> projects;
+        private readonly Lazy<HashSet<string>> projectDirectories;
         private readonly Dictionary<string, string?> projectDirectoriesOfDirectories = new(PathComparer);
         private List<string>? repositoryProjectFiles;
 
-        public MatchContext(ChangeSet changeSet, ImpactAnalysisResult result, CodeBaseIndex codeBaseIndex, string? rootDirectory)
+        public MatchContext(ChangeSet changeSet, Func<IReadOnlyList<BuildOutputProject>> getProjects, string? rootDirectory)
         {
             this.changeSet = changeSet;
-            this.result = result;
             this.root = rootDirectory == null ? null : Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDirectory));
 
             // The root may be given through a link, which git resolves, so the paths of the changes may be spelled with what it links to. They are all spelled as the root is.
@@ -330,15 +315,19 @@ internal static class ImpactAllMatcher
                     .Distinct(PathComparer)
                     .ToArray();
             this.changedPaths = changeSet.FileChanges.SelectMany(x => x is RenamedFile renamedFile ? new[] { renamedFile.OldPath, renamedFile.Path } : [x.Path]).Select(this.Normalize).Distinct(PathComparer).ToList();
-            this.projects = codeBaseIndex.Projects.Select(this.CreateProjectInfo).ToList();
+            this.projects = new Lazy<List<ProjectInfo>>(() => getProjects().Select(this.CreateProjectInfo).ToList());
 
             // A changed project file marks a project directory too, also one that is deleted.
-            this.projectDirectories = this.projects.Select(x => x.Directory)
+            this.projectDirectories = new Lazy<HashSet<string>>(() => this.Projects.Select(x => x.Directory)
                 .Concat(this.changedPaths.Where(x => x.EndsWith(ProjectFileExtension, StringComparison.OrdinalIgnoreCase)).Select(Path.GetDirectoryName))
                 .OfType<string>()
                 .Select(Path.TrimEndingDirectorySeparator)
-                .ToHashSet(PathComparer);
+                .ToHashSet(PathComparer));
         }
+
+        private List<ProjectInfo> Projects => this.projects.Value;
+
+        private HashSet<string> ProjectDirectories => this.projectDirectories.Value;
 
         public string? MatchPath(string pattern)
         {
@@ -359,13 +348,8 @@ internal static class ImpactAllMatcher
             var matchingProjects = HasWildcard(normalizedPattern) ? this.FindProjectsByPattern(normalizedPattern, isPath) : this.FindProjects(normalizedPattern, isPath);
             foreach (var project in matchingProjects)
             {
-                // A changed declaration counts when it is one of the project, and not a member of it that a removal elsewhere affected, such as one that a removed override overrode.
+                // A changed file of the project counts: a source file it compiles, its project file, or another file in its directory.
                 var projectName = project.AssemblyName ?? Path.GetFileNameWithoutExtension(project.ProjectFilePath) ?? pattern;
-                if (project.AssemblyName != null && this.result.AffectedSymbols.FirstOrDefault(x => !x.IsPropagated && string.Equals(x.Symbol.Id.Assembly, project.AssemblyName, StringComparison.OrdinalIgnoreCase)) is { } affectedSymbol)
-                {
-                    return (this.Describe(affectedSymbol.FilePath), projectName);
-                }
-
                 if (this.changedPaths.FirstOrDefault(x => this.BelongsTo(x, project)) is { } path)
                 {
                     return (this.Describe(path), projectName);
@@ -378,37 +362,21 @@ internal static class ImpactAllMatcher
         public string? MatchNamespace(string pattern)
         {
             // A namespace matches the declarations in it and in the namespaces and types below it. A * stands for any characters, dots included.
+            // What changed is read from the texts of each changed source file of a project, parsed the way the project parses it.
             var isMatch = GetNamespacePredicate(pattern);
-            foreach (var affectedSymbol in this.result.AffectedSymbols)
+            foreach (var path in this.changedPaths.Where(x => x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase)))
             {
-                // A member that a removal elsewhere affected, such as one that a removed override overrode, did not change itself.
-                var id = affectedSymbol.Symbol.Id;
-                if (affectedSymbol.IsPropagated)
+                // A file that projects compile is parsed the way each of them parses it, as a linked file can have declarations that only some of them compile.
+                // A file that no project compiles is a source of a project that does not tell its files, the one of its directory, and otherwise no source.
+                var projectsOfFile = this.Projects.Where(x => x.Files.Contains(path)).ToList();
+                if (projectsOfFile.Count == 0)
                 {
-                    continue;
+                    projectsOfFile = this.Projects.Where(x => x.Files.Count == 0 && this.BelongsTo(path, x)).Take(1).ToList();
                 }
 
-                if (id.Id.StartsWith(AssemblyIdPrefix, StringComparison.Ordinal))
+                if (projectsOfFile.SelectMany(x => this.GetChangedNames(path, x)).FirstOrDefault(isMatch) is { } changedName)
                 {
-                    // A project without debug information, or a file without text, tells only that the assembly changed, once for all of its changed files.
-                    // What changed is then read from the texts of each changed source file of the project.
-                    var projectsOfAssembly = this.projects.Where(x => string.Equals(x.AssemblyName, id.Assembly, StringComparison.OrdinalIgnoreCase)).ToList();
-                    var index = projectsOfAssembly.Select(x => x.Index).FirstOrDefault(x => x != null);
-                    var filePaths = this.changedPaths.Where(x => x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase) && projectsOfAssembly.Any(project => project.Files.Count > 0 ? project.Files.Contains(x) : this.BelongsTo(x, project)))
-                        .Prepend(this.Normalize(affectedSymbol.FilePath))
-                        .Where(x => x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase))
-                        .Distinct(PathComparer);
-                    if (filePaths.SelectMany(x => this.GetChangedNames(x, index)).FirstOrDefault(isMatch) is { } changedName)
-                    {
-                        return changedName;
-                    }
-
-                    continue;
-                }
-
-                if (GetQualifiedName(id.Id) is { } qualifiedName && isMatch(qualifiedName))
-                {
-                    return qualifiedName;
+                    return changedName;
                 }
             }
 
@@ -417,7 +385,11 @@ internal static class ImpactAllMatcher
 
         public string? MatchUnanalyzed()
         {
-            return this.result.UnanalyzedChanges.Select(x => x.Path).FirstOrDefault(x => !x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase)) is { } path ? this.Describe(path) : null;
+            // A file that is not a C# source is analyzed only when it is the project file of a project, whose change affects the project as a whole.
+            var path = this.changeSet.FileChanges
+                .Select(x => x.Path)
+                .FirstOrDefault(x => !x.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase) && !this.Projects.Any(project => project.ProjectFilePath != null && PathComparer.Equals(project.ProjectFilePath, this.Normalize(x))));
+            return path == null ? null : this.Describe(path);
         }
 
         private List<ProjectInfo> FindProjects(string normalizedPattern, bool isPath)
@@ -431,7 +403,7 @@ internal static class ImpactAllMatcher
 
             // A project file name names a project file, and a name without an extension the assembly or the project file.
             var isProjectFileName = !isPath && name.Length != normalizedPattern.Length;
-            var matchingProjects = this.projects
+            var matchingProjects = this.Projects
                 .Where(x => patternPath != null
                     ? x.ProjectFilePath != null && PathComparer.Equals(x.ProjectFilePath, patternPath)
                     : (!isProjectFileName && string.Equals(x.AssemblyName, name, StringComparison.OrdinalIgnoreCase)) || (x.ProjectFilePath != null && string.Equals(Path.GetFileNameWithoutExtension(x.ProjectFilePath), name, StringComparison.OrdinalIgnoreCase)))
@@ -480,11 +452,11 @@ internal static class ImpactAllMatcher
                 isMatchingAssembly = x => !isProjectFileName && x != null && regex.IsMatch(x);
             }
 
-            var matchingProjects = this.projects.Where(x => isMatchingAssembly(x.AssemblyName) || (x.ProjectFilePath != null && isMatchingFile(x.ProjectFilePath))).ToList();
+            var matchingProjects = this.Projects.Where(x => isMatchingAssembly(x.AssemblyName) || (x.ProjectFilePath != null && isMatchingFile(x.ProjectFilePath))).ToList();
             if (this.root != null)
             {
                 // The projects that the tests do not reference are found in the repository, and deleted ones among the changes.
-                var indexedProjectFilePaths = this.projects.Select(x => x.ProjectFilePath).OfType<string>().ToHashSet(PathComparer);
+                var indexedProjectFilePaths = this.Projects.Select(x => x.ProjectFilePath).OfType<string>().ToHashSet(PathComparer);
                 var root = this.root;
                 matchingProjects.AddRange(this.GetRepositoryProjectFiles()
                     .Concat(this.changedPaths.Where(x => x.EndsWith(ProjectFileExtension, StringComparison.OrdinalIgnoreCase)))
@@ -502,11 +474,14 @@ internal static class ImpactAllMatcher
             return this.repositoryProjectFiles ??= this.root == null ? [] : EnumerateProjectFiles(this.root).Select(this.Normalize).ToList();
         }
 
-        private ProjectInfo CreateProjectInfo(ProjectIndex index)
+        private ProjectInfo CreateProjectInfo(BuildOutputProject project)
         {
-            var projectFilePath = string.IsNullOrEmpty(index.ProjectFilePath) ? null : this.Normalize(index.ProjectFilePath);
-            var files = index.Files.Select(x => x.Path).Where(Path.IsPathRooted).Select(this.Normalize).ToHashSet(PathComparer);
-            return new ProjectInfo(index.AssemblyName, projectFilePath, projectFilePath == null ? null : Path.GetDirectoryName(projectFilePath), files, index);
+            // The project file is the one the index takes: the one the build output names, or the one above most of the source files.
+            var documents = project.DebugInformation.Documents;
+            var foundProjectFilePath = project.ProjectFilePath ?? AssemblyIndexer.FindProjectFile(documents);
+            var projectFilePath = string.IsNullOrEmpty(foundProjectFilePath) ? null : this.Normalize(foundProjectFilePath);
+            var files = documents.Where(Path.IsPathRooted).Select(this.Normalize).ToHashSet(PathComparer);
+            return new ProjectInfo(project.AssemblyName, projectFilePath, projectFilePath == null ? null : Path.GetDirectoryName(projectFilePath), files, project.DebugInformation);
         }
 
         private bool BelongsTo(string path, ProjectInfo project)
@@ -557,7 +532,7 @@ internal static class ImpactAllMatcher
                 // Above the root of the repository, only the directories of the projects of the code base are looked at, and not the file system.
                 visited.Add(current);
                 var isInRepository = this.root == null || PathComparer.Equals(current, this.root) || IsInDirectory(current, this.root);
-                if (this.projectDirectories.Contains(current) || (isInRepository && HasProjectFile(current)))
+                if (this.ProjectDirectories.Contains(current) || (isInRepository && HasProjectFile(current)))
                 {
                     projectDirectory = current;
                     break;
@@ -585,7 +560,7 @@ internal static class ImpactAllMatcher
             return projectFiles.Count == 1 ? projectFiles[0] : null;
         }
 
-        private IEnumerable<string> GetChangedNames(string filePath, ProjectIndex? index)
+        private IEnumerable<string> GetChangedNames(string filePath, ProjectInfo project)
         {
             var fileChanges = this.changeSet.FileChanges.Where(x => PathComparer.Equals(this.Normalize(x.Path), filePath)).Take(1).ToList();
             if (fileChanges.Count == 0)
@@ -612,7 +587,7 @@ internal static class ImpactAllMatcher
                 text = null;
             }
 
-            return text == null ? [] : GetChangedDeclarationNames(oldText, text, GetParseOptions(index));
+            return text == null ? [] : GetChangedDeclarationNames(oldText, text, GetParseOptions(project.DebugInformation));
         }
 
         private string Normalize(string path)

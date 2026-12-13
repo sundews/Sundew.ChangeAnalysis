@@ -42,4 +42,10 @@ public sealed record AssemblyLoadOptions
     /// They are needed for the assemblies of a build that does so, which is what <c>ContinuousIntegrationBuild</c> makes a build do.
     /// </summary>
     public ImmutableArray<SourceRoot> SourceRoots { get; init; } = ImmutableArray<SourceRoot>.Empty;
+
+    /// <summary>
+    /// Gets the projects of the directory when they were already found with <see cref="BuildOutputReader.FindProjects"/> for the same <see cref="SourceRoots"/>, so that they are not found again,
+    /// or <c>null</c> to find them. It is only used without <see cref="Projects"/>.
+    /// </summary>
+    public BuildOutputProjects? BuildOutput { get; init; }
 }
