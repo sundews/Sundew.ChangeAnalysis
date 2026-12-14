@@ -41,6 +41,12 @@ public sealed record Package(
     public ValueArray<PackageDebugInformation> DebugInformation { get; init; } = ValueArray<PackageDebugInformation>.Empty;
 
     /// <summary>
+    /// Gets a value indicating whether the package was made from the evaluation of its project, before a build, and not read from a package that a build packed.
+    /// Its frameworks have no assemblies, so the public API of such a package is not compared: <see cref="Projects.ProjectPackages"/> makes them.
+    /// </summary>
+    public bool IsFromProject { get; init; }
+
+    /// <summary>
     /// Gives the id and the version of the package.
     /// </summary>
     /// <returns>The id and the version.</returns>

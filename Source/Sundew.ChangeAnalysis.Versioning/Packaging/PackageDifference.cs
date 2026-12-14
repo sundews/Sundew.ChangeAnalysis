@@ -17,16 +17,18 @@ using NuGet.Frameworks;
 /// <param name="Message">The message that describes the difference.</param>
 public closed partial record PackageDifference(string Subject, string Message)
 {
-    private static string Describe(PackageDependency before, PackageDependency after, DependencyChange change, bool isInPublicApi, ChangeLevel? dependencyApiLevel)
+    private static string Describe(PackageDependency before, PackageDependency after, DependencyChange change, bool isInPublicApi, ChangeLevel? dependencyApiLevel, bool isApiCompared)
     {
         return change switch
         {
+            DependencyChange.RaisedToNewMajor when !isApiCompared => $"The dependency on {after.Id} was raised from {before.Versions} to {after.Versions}, a new major version, and whether its types are in the public API is not known before the build: compared with the packages of the build, it is a major change (MA04) when they are and its own public API has major changes.",
             DependencyChange.RaisedToNewMajor => $"The dependency on {after.Id} was raised from {before.Versions} to {after.Versions}, a new major version{DescribeApiLevel(dependencyApiLevel)}, and its types are {(isInPublicApi ? string.Empty : "not ")}in the public API.",
             DependencyChange.RaisedWithinMajor => $"The dependency on {after.Id} was raised from {before.Versions} to {after.Versions}, within the same major version.",
             DependencyChange.Lowered => $"The dependency on {after.Id} was lowered from {before.Versions} to {after.Versions}.",
             DependencyChange.BuildOnlyChanged => $"The dependency on {after.Id}, which only the build uses, changed from {before.Versions} to {after.Versions}.",
             DependencyChange.MadeBuildOnly => $"The dependency on {after.Id} is no longer compiled against: its compile assets are excluded.",
             DependencyChange.MadeCompiledAgainst => $"The dependency on {after.Id} was only used by the build and is now compiled against.",
+            DependencyChange.RaisedWithPackage => $"The dependency on {after.Id} was raised from {before.Versions} to {after.Versions} with the version of the package, which it shares.",
             _ => $"The versions of the dependency on {after.Id} changed from {before.Versions} to {after.Versions}.",
         };
     }
@@ -98,8 +100,9 @@ public closed partial record PackageDifference(string Subject, string Message)
     /// <param name="IsInPublicApi">Whether types of the dependency are in the public API of the package, before or after the change.</param>
     /// <param name="DependencyApiLevel">The level of the changes of the public API of the dependency itself, from the comparison of its two versions,
     /// or <c>null</c> when they were not compared: a dependency that is raised to a new major version and whose types are in the public API is compared, when both versions are found.</param>
-    public sealed partial record DependencyChanged(PackageDependency Before, PackageDependency After, DependencyChange Change, bool IsInPublicApi, ChangeLevel? DependencyApiLevel = null)
-        : PackageDifference(After.Id, Describe(Before, After, Change, IsInPublicApi, DependencyApiLevel));
+    /// <param name="IsApiCompared">Whether the public API of the package was compared, which tells whether the types of the dependency are in it. It is not for a package that was made from its project.</param>
+    public sealed partial record DependencyChanged(PackageDependency Before, PackageDependency After, DependencyChange Change, bool IsInPublicApi, ChangeLevel? DependencyApiLevel = null, bool IsApiCompared = true)
+        : PackageDifference(After.Id, Describe(Before, After, Change, IsInPublicApi, DependencyApiLevel, IsApiCompared));
 
     /// <summary>
     /// A file other than an assembly that code compiles against was added, removed or changed: a README, documentation, content, a tool or an analyzer.

@@ -8,6 +8,7 @@
 namespace Sundew.ChangeAnalysis.Versioning.Tool.Development.IntegrationTests;
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -24,6 +25,10 @@ public class GitFixture
 {
     private const string OrderPath = "Shop/Order.cs";
     private const string Order = "namespace Shop;\n\npublic class Order\n{\n    public void Send() { }\n\n    public void Cancel() { }\n}\n";
+    private const string ToolProgramPath = "Shop.Tool/Program.cs";
+    private const string ToolProgram = "namespace Shop.Tool;\n\ninternal static class Program\n{\n    public static void Main() { }\n}\n";
+    private const string Readme = "# Shop\n\nOrders and their prices.\n";
+    private const string ToolSettings = "<DotNetCliTool Version=\"1\"><Commands><Command Name=\"shop\" EntryPoint=\"Shop.Tool.dll\" Runner=\"dotnet\" /></Commands></DotNetCliTool>";
 
     [Test]
     public async Task Run_When_OnlyACommentChangedSinceTheRelease_Then_LevelShouldBeNone()
@@ -92,8 +97,12 @@ public class GitFixture
 
         var result = await release.RunAsync("1.0.1");
 
+        // The package is released with the next version of the others, which tells consumers that there is more.
         result.ExitCode.Should().Be(0, result.Error);
-        result.Error.Should().Contain("Billing 1.0.1 has no package in the baseline, so it has no level: it is a first release.");
+        result.Output.Should().Be("minor" + Environment.NewLine);
+        result.Error.Should().Contain("Billing 1.0.1 has no package in the baseline: it is a first release.")
+            .And.Contain("  MI21 minor: Billing was added to packages that were released before, which share their version.")
+            .And.Contain("Versioning: the changes are minor and need a minor bump, from 1 package compared with the baseline and 1 added package.");
     }
 
     [Test]
@@ -167,7 +176,8 @@ public class GitFixture
         var result = await release.RunAsync("1.0.1", "--since", "main");
 
         result.ExitCode.Should().Be(0, result.Error);
-        result.Error.Should().Contain("Shop.Templates 1.0.1 has no package in the baseline, so it has no level: it is a first release.")
+        result.Error.Should().Contain("Shop.Templates 1.0.1 has no package in the baseline: it is a first release.")
+            .And.Contain("  MI21 minor: Shop.Templates was added")
             .And.Contain("The build file eng/Versions.props changed, which is in the directory of no project, so it is taken to be one that the shipped projects import, and Shop 1.0.1 is taken to be built with it: the sources at the base are compiled with the projects as they are now, so what it changes is not analyzed.");
     }
 
@@ -278,7 +288,9 @@ public class GitFixture
 
         result.ExitCode.Should().Be(0, result.Error);
         result.Error.Should().Contain($"warning SVA1003: Shop.Templates is in neither the global packages folder nor the NuGet sources of the repository (release), and no project of it is known to have been there at v.1.0.0 ({release.Commit[..7]}), so it is taken to be new since then.")
-            .And.Contain("Shop.Templates 1.0.1 has no package in the baseline, so it has no level: it is a first release.");
+            .And.Contain("Shop.Templates 1.0.1 has no package in the baseline: it is a first release.")
+            .And.Contain("  MI21 minor: Shop.Templates was added");
+        result.Output.Should().Be("minor" + Environment.NewLine);
     }
 
     [Test]
@@ -404,21 +416,175 @@ public class GitFixture
         }
     }
 
+    [Test]
+    public async Task Run_When_TheCodeOfAToolChangedSinceTheRelease_Then_LevelShouldBePatchAtItsSource()
+    {
+        using var release = new Release(withTool: true);
+        release.Repository.Write(ToolProgramPath, ToolProgram.Replace("public static void Main() { }", "public static void Main() { System.Console.WriteLine(); }"));
+
+        var result = await release.RunAsync("1.0.1");
+
+        // The assemblies of a tool differ in every build, so they are compared by the changes of their sources.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().Contain("Shop.Tool 1.0.1 against 1.0.0: patch changes.")
+            .And.Contain("  PA01 patch: The method 'Shop.Tool.Program.Main' changed, and the public API shows no difference for it. (Shop.Tool.dll, net10.0) at Shop.Tool/Program.cs(5)")
+            .And.NotContain("PA07");
+    }
+
+    [Test]
+    public async Task Run_When_AToolThatBringsALibraryOfTheReleaseAlongWasAdded_Then_ItShouldBeAFirstRelease()
+    {
+        using var release = new Release();
+        release.Repository.Write("Shop.Tool/Shop.Tool.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+        var programPath = release.Repository.Write(ToolProgramPath, ToolProgram);
+
+        // The tool runs with the library of the repository, which was released before.
+        new SamplePackage("Shop.Tool", "1.0.1")
+            .WithSources("net10.0", [programPath], isTool: true)
+            .WithSources("net10.0", [release.Repository.GetPath(OrderPath)], assemblyName: "Shop", isTool: true)
+            .WithFile("tools/net10.0/any/DotnetToolSettings.xml", ToolSettings)
+            .WithMetadata("<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>")
+            .Write(release.PackagesPath);
+
+        var result = await release.RunAsync("1.0.1");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("minor" + Environment.NewLine);
+        result.Error.Should().Contain("Shop.Tool 1.0.1 has no package in the baseline: it is a first release.")
+            .And.Contain("  MI21 minor: Shop.Tool was added to packages that were released before, which share their version.");
+    }
+
+    [Test]
+    public async Task Run_When_NothingChangedSinceTheReleaseOfATool_Then_LevelShouldBeNone()
+    {
+        using var release = new Release(withTool: true);
+
+        var result = await release.RunAsync("1.0.1");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine);
+        result.Error.Should().Contain("Shop.Tool 1.0.1 against 1.0.0: no change that the comparison sees.").And.NotContain("PA07");
+    }
+
+    [Test]
+    public async Task Run_When_TheCodeOfAToolChangedAndTheBaseIsItsSources_Then_LevelShouldBePatch()
+    {
+        using var release = new Release(publish: false, withTool: true);
+        release.Repository.Write(ToolProgramPath, ToolProgram.Replace("public static void Main() { }", "public static void Main() { System.Console.WriteLine(); }"));
+
+        var result = await release.RunAsync("1.0.1", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().Contain("  PA01 patch: The method 'Shop.Tool.Program.Main' changed, and the public API shows no difference for it. (Shop.Tool.dll, net10.0) at Shop.Tool/Program.cs(5)")
+            .And.NotContain("NO02");
+    }
+
+    [Test]
+    [Arguments("release")]
+    [Arguments("sources")]
+    public async Task Run_When_AReadmeOfTheRepositoryThatThePackagePacksChanged_Then_LevelShouldBePatch(string baseKind)
+    {
+        using var release = new Release(publish: baseKind == "release", packsReadme: true);
+        release.Repository.Write("README.md", Readme + "\nMore about orders.\n");
+
+        var result = await release.RunAsync("1.0.1", "--base", baseKind);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().Contain(baseKind == "release" ? "  PA07 patch: The file 'README.md' was changed." : "  PA07 patch: The file 'README.md', which the package packs, changed.")
+            .And.NotContain("NO02");
+    }
+
+    [Test]
+    public async Task Run_When_OnlyCommentsOfTheProjectFileChanged_Then_LevelShouldBeNone()
+    {
+        using var release = new Release();
+        release.Repository.Write("Shop/Shop.csproj", "<!-- The shop. -->\n<Project Sdk=\"Microsoft.NET.Sdk\">\n  <!-- Nothing else. -->\n</Project>\n");
+
+        var result = await release.RunAsync("1.0.1");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine);
+        result.Error.Should().Contain("  NO01 none: Only comments or whitespace of the project file changed. (Shop.dll, net10.0) at Shop/Shop.csproj").And.NotContain("PA09");
+    }
+
+    [Test]
+    public async Task Run_When_AFileInTheDirectoryOfAShippedProjectChanged_Then_LevelShouldBePatchAsNotAnalyzed()
+    {
+        using var release = new Release();
+        release.Repository.Write("Shop/orders.json", "[]");
+
+        var result = await release.RunAsync("1.0.1");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().Contain("  PA11 patch: A file in the directory of the project that is neither a C# source nor packed changed, so what it changes is not analyzed. (Shop.dll, net10.0) at Shop/orders.json");
+    }
+
+    [Test]
+    public async Task Run_When_ProjectsAreGivenAndAPackedProjectWasDeleted_Then_LevelShouldBeMajor()
+    {
+        using var release = new Release(withTool: true);
+        Directory.Delete(release.Repository.GetPath("Shop.Tool"), true);
+
+        var result = await release.RunAsync("1.0.1", "--projects", release.Repository.Path);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain("Shop 1.0.1 against 1.0.0: no change that the comparison sees.")
+            .And.Contain("Shop.Tool 1.0.0 was packed at v.1.0.0")
+            .And.Contain("its project Shop.Tool/Shop.Tool.csproj was deleted")
+            .And.Contain("  MA51 major: Shop.Tool was removed from the packages that share their version, so its consumers get no new version of it.")
+            .And.NotContain("The bump is predicted");
+    }
+
+    [Test]
+    public async Task Run_When_ProjectsAreGivenAndAPackedProjectHasNoPackage_Then_ItShouldBeWarnedAbout()
+    {
+        using var release = new Release();
+        release.Repository.Write("Shop.Money/Shop.Money.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+
+        var result = await release.RunAsync("1.0.1", "--projects", release.Repository.Path);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine);
+        result.Error.Should().Contain("warning SVA1003: The project ").And.Contain("packs Shop.Money, which is not among the packages, so it is not compared.");
+    }
+
     /// <summary>
     /// A repository with a project, whose release is tagged v.1.0.0 and whose package is in a NuGet source of the repository.
+    /// With a tool, a second project is packed as a .NET tool, and with a README, the README of the repository is packed into the package of the project.
     /// </summary>
     private sealed class Release : IDisposable
     {
         private readonly TemporaryDirectory directory = new();
 
-        public Release(bool publish = true)
+        private readonly bool withTool;
+        private readonly bool packsReadme;
+
+        public Release(bool publish = true, bool withTool = false, bool packsReadme = false)
         {
+            this.withTool = withTool;
+            this.packsReadme = packsReadme;
             this.FeedPath = this.directory.Create("feed");
             this.PackagesPath = this.directory.Create("packages");
             this.GlobalPackagesPath = this.directory.Create("global");
             this.Repository = new TemporaryRepository();
             this.Repository.Write("Shop/Shop.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
             var orderPath = this.Repository.Write(OrderPath, Order);
+            var toolProgramPath = withTool ? this.Repository.Write(ToolProgramPath, ToolProgram) : null;
+            if (withTool)
+            {
+                this.Repository.Write("Shop.Tool/Shop.Tool.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />");
+            }
+
+            if (packsReadme)
+            {
+                this.Repository.Write("README.md", Readme);
+            }
+
             this.Repository.Write(
                 "NuGet.Config",
                 $"""
@@ -437,7 +603,11 @@ public class GitFixture
             this.Repository.Git("tag", "v.1.0.0");
             if (publish)
             {
-                new SamplePackage("Shop", "1.0.0").WithSources("net10.0", [orderPath]).Write(this.FeedPath, this.Commit);
+                this.CreateShop("1.0.0", [orderPath]).Write(this.FeedPath, this.Commit);
+                if (toolProgramPath != null)
+                {
+                    CreateTool("1.0.0", toolProgramPath).Write(this.FeedPath, this.Commit);
+                }
             }
         }
 
@@ -463,7 +633,14 @@ public class GitFixture
                 File.Delete(Path.Combine(this.PackagesPath, $"Shop.{version}{extension}"));
             }
 
-            new SamplePackage("Shop", version).WithSources("net10.0", sources).Write(this.PackagesPath);
+            this.CreateShop(version, sources).Write(this.PackagesPath);
+            if (this.withTool && File.Exists(this.Repository.GetPath(ToolProgramPath)))
+            {
+                File.Delete(Path.Combine(this.PackagesPath, $"Shop.Tool.{version}.nupkg"));
+                File.Delete(Path.Combine(this.PackagesPath, $"Shop.Tool.{version}.snupkg"));
+                CreateTool(version, this.Repository.GetPath(ToolProgramPath)).Write(this.PackagesPath);
+            }
+
             return ToolRunner.RunAsync(this.GlobalPackagesPath, ["--packages", this.PackagesPath, "--repository", this.RepositoryArgument ?? this.Repository.Path, .. arguments]);
         }
 
@@ -471,6 +648,20 @@ public class GitFixture
         {
             this.Repository.Dispose();
             this.directory.Dispose();
+        }
+
+        private static SamplePackage CreateTool(string version, string programPath)
+        {
+            return new SamplePackage("Shop.Tool", version)
+                .WithSources("net10.0", [programPath], isTool: true)
+                .WithFile("tools/net10.0/any/DotnetToolSettings.xml", ToolSettings)
+                .WithMetadata("<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>");
+        }
+
+        private SamplePackage CreateShop(string version, IEnumerable<string> sources)
+        {
+            var package = new SamplePackage("Shop", version).WithSources("net10.0", sources);
+            return this.packsReadme ? package.WithFile("README.md", File.ReadAllText(this.Repository.GetPath("README.md"))).WithMetadata("<readme>README.md</readme>") : package;
         }
     }
 }

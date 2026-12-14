@@ -78,8 +78,9 @@ public sealed class SamplePackage(string id, string version)
     /// <param name="preprocessorSymbols">The preprocessor symbols that the files are parsed with.</param>
     /// <param name="mappedRoot">A directory that the debug information names as <c>/_/</c>, the way a build on a build server writes the root of a repository, or <c>null</c>.</param>
     /// <param name="assemblyName">The name of the assembly, the id of the package unless another one is given.</param>
+    /// <param name="isTool">A value indicating whether the assembly is one that a .NET tool runs with, in <c>tools/&lt;framework&gt;/any</c>, instead of one in <c>lib</c>.</param>
     /// <returns>This package.</returns>
-    public SamplePackage WithSources(string framework, IEnumerable<string> sourceFilePaths, SampleSymbols symbols = SampleSymbols.SymbolPackage, IEnumerable<string>? preprocessorSymbols = null, string? mappedRoot = null, string? assemblyName = null)
+    public SamplePackage WithSources(string framework, IEnumerable<string> sourceFilePaths, SampleSymbols symbols = SampleSymbols.SymbolPackage, IEnumerable<string>? preprocessorSymbols = null, string? mappedRoot = null, string? assemblyName = null, bool isTool = false)
     {
         var name = assemblyName ?? id;
         var parseOptions = ParseOptions.WithPreprocessorSymbols(preprocessorSymbols ?? []);
@@ -94,7 +95,7 @@ public sealed class SamplePackage(string id, string version)
             throw new InvalidOperationException($"The sources of {id} do not compile:{Environment.NewLine}{string.Join(Environment.NewLine, result.Diagnostics.Where(x => x.Severity == DiagnosticSeverity.Error))}");
         }
 
-        var assemblyPath = $"lib/{framework}/{name}.dll";
+        var assemblyPath = isTool ? $"tools/{framework}/any/{name}.dll" : $"lib/{framework}/{name}.dll";
         this.files.Add((assemblyPath, stream.ToArray()));
         switch (symbols)
         {
@@ -144,7 +145,18 @@ public sealed class SamplePackage(string id, string version)
     /// <returns>This package.</returns>
     public SamplePackage WithFile(string path, string content)
     {
-        this.files.Add((path, Encoding.UTF8.GetBytes(content)));
+        return this.WithFile(path, Encoding.UTF8.GetBytes(content));
+    }
+
+    /// <summary>
+    /// Adds a file with the given bytes.
+    /// </summary>
+    /// <param name="path">The path of the file in the package.</param>
+    /// <param name="content">The bytes of the file.</param>
+    /// <returns>This package.</returns>
+    public SamplePackage WithFile(string path, byte[] content)
+    {
+        this.files.Add((path, content));
         return this;
     }
 

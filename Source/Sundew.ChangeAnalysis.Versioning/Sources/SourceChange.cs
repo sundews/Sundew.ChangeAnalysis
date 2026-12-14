@@ -17,11 +17,11 @@ using Sundew.ChangeAnalysis.Declarations;
 /// <param name="Rule">The rule.</param>
 /// <param name="Subject">What the change is about: the name of a declaration, or the path of a file relative to the root of the repository.</param>
 /// <param name="Message">The message that describes the change.</param>
-/// <param name="Assembly">The file name of the assembly whose sources changed.</param>
+/// <param name="Assembly">The file name of the assembly whose sources changed, or <c>null</c> for a file that the package packs.</param>
 /// <param name="Frameworks">The frameworks of the assembly that the change applies to, as short names, or none when the change applies to all of them.</param>
 /// <param name="Location">Where the change is.</param>
 /// <param name="DeclarationChange">The change of the declaration, or <c>null</c> for a change of a file as a whole.</param>
-public sealed record SourceChange(VersioningRule Rule, string Subject, string Message, string Assembly, ValueArray<string> Frameworks, SourceLocation Location, DeclarationChange? DeclarationChange)
+public sealed record SourceChange(VersioningRule Rule, string Subject, string Message, string? Assembly, ValueArray<string> Frameworks, SourceLocation Location, DeclarationChange? DeclarationChange)
 {
     /// <summary>
     /// Gets the level of the change, which is the level of its rule.

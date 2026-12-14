@@ -9,10 +9,12 @@ namespace Sundew.ChangeAnalysis.Versioning.Packaging;
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using Microsoft.CodeAnalysis;
 using NuGet.Frameworks;
+using NuGet.Versioning;
 using Sundew.Base.Collections.Immutable;
 
 /// <summary>
@@ -22,6 +24,8 @@ using Sundew.Base.Collections.Immutable;
 /// </summary>
 public static class PackageComparer
 {
+    private static readonly string[] BuiltToolExtensions = [".dll", ".exe", ".pdb"];
+
     /// <summary>
     /// Compares two versions of a package.
     /// </summary>
@@ -65,14 +69,19 @@ public static class PackageComparer
             findings.Add(new PackageDifference.FrameworkAdded(framework));
         }
 
-        CompareAssemblies(supported, baseLoader, loader, findings, options, cancellationToken);
+        // A package that was made from its project has no assemblies, so there is no API to compare.
+        var comparesApi = options.ComparesApi && !basePackage.IsFromProject && !package.IsFromProject;
+        if (comparesApi)
+        {
+            CompareAssemblies(supported, baseLoader, loader, findings, options, cancellationToken);
+        }
 
         // A package without assemblies, such as one that only brings others, still has dependencies for frameworks.
         var dependencyFrameworks = supported.Count > 0 || baseFrameworks.Count > 0
             ? supported.Select(x => x.Consumer).ToList()
             : basePackage.DependencyGroups.Select(x => x.Framework).Union(package.DependencyGroups.Select(x => x.Framework)).OrderBy(x => x.GetShortFolderName(), StringComparer.Ordinal).ToList();
-        CompareDependencies(basePackage, package, dependencyFrameworks, supported, baseLoader, loader, findings, options, notes, cancellationToken);
-        CompareFiles(basePackage, package, findings);
+        CompareDependencies(basePackage, package, dependencyFrameworks, supported, baseLoader, loader, findings, options with { ComparesApi = comparesApi }, notes, cancellationToken);
+        CompareFiles(basePackage, package, findings, options);
         return new PackageComparison(basePackage, package, findings.ToValueArray(), notes.Distinct(StringComparer.Ordinal).ToValueArray());
     }
 
@@ -150,14 +159,20 @@ public static class PackageComparer
                 var baseDependency = baseDependencies[key];
                 if (GetChange(baseDependency, dependency) is { } change)
                 {
-                    var isInPublicApi = change == DependencyChange.RaisedToNewMajor && IsInPublicApi(dependency.Id, consumer, supported, baseLoader, loader, apiAssemblyNames);
+                    if (IsRaisedWithPackage(basePackage, package, baseDependency, dependency, change, options))
+                    {
+                        change = DependencyChange.RaisedWithPackage;
+                    }
+
+                    // Without the API, whether the types of the dependency are in it is not known, and the dependency is taken to be one whose types are not.
+                    var isInPublicApi = change == DependencyChange.RaisedToNewMajor && options.ComparesApi && IsInPublicApi(dependency.Id, consumer, supported, baseLoader, loader, apiAssemblyNames);
                     var apiLevel = isInPublicApi && options.ComparesDependencyApis ? GetDependencyApiLevel(baseDependency, dependency, options, apiLevels, notes, cancellationToken) : null;
-                    var difference = new PackageDifference.DependencyChanged(baseDependency, dependency, change, isInPublicApi, apiLevel);
+                    var difference = new PackageDifference.DependencyChanged(baseDependency, dependency, change, isInPublicApi, apiLevel, options.ComparesApi);
                     findings.Add(difference, null, consumer);
                     if (change == DependencyChange.RaisedToNewMajor && VersioningRules.GetRule(difference) != VersioningRules.ApiDependencyRaisedToNewMajor)
                     {
                         // A consumer that uses the dependency as well gets the new major version with this one, and what it was written for may not work with it.
-                        notes.Add($"The dependency on {dependency.Id} was raised to a new major version, {dependency.Versions}, which is a minor change of this package: a consumer that also uses {dependency.Id} gets that version, and code of it that was written for {baseDependency.Versions} may break.");
+                        notes.Add($"The dependency on {dependency.Id} was raised to a new major version, {dependency.Versions}, which is {(options.ComparesApi ? "a minor change of this package" : "taken for a minor change of this package until the build tells whether its types are in the public API")}: a consumer that also uses {dependency.Id} gets that version, and code of it that was written for {baseDependency.Versions} may break.");
                     }
                 }
             }
@@ -204,6 +219,67 @@ public static class PackageComparer
     {
         // A package and a shared framework of the same name are not the same dependency.
         return dependency.Kind == PackageDependencyKind.FrameworkReference ? "framework:" + dependency.Id : dependency.Id;
+    }
+
+    private static HashSet<(string Folder, string Name)> GetBuiltToolFiles(Package package, IReadOnlySet<string> assemblyNames)
+    {
+        // The debug information of the package tells where the assemblies of a tool whose sources are compared are, which the base of the package, read without its symbols, may not tell.
+        return package.DebugInformation
+            .Where(x => x.IsTool && assemblyNames.Contains(x.Name))
+            .Select(x => (x.AssemblyPath[..(x.AssemblyPath.LastIndexOf('/') + 1)], x.Name))
+            .ToHashSet();
+    }
+
+    private static bool IsBuiltToolFile(string path, HashSet<(string Folder, string Name)> builtToolFiles)
+    {
+        // An assembly, its debug information and its satellite assemblies, in a folder of a culture below that of the assembly.
+        if (builtToolFiles.Count == 0)
+        {
+            return false;
+        }
+
+        var separator = path.LastIndexOf('/');
+        var folder = path[..(separator + 1)];
+        var fileName = path[(separator + 1)..];
+        var extension = Path.GetExtension(fileName);
+        if (!BuiltToolExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(fileName);
+        if (builtToolFiles.Any(x => string.Equals(x.Folder, folder, StringComparison.OrdinalIgnoreCase) && string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        const string satelliteSuffix = ".resources";
+        var parentSeparator = separator > 0 ? path.LastIndexOf('/', separator - 1) : -1;
+        return name.EndsWith(satelliteSuffix, StringComparison.OrdinalIgnoreCase) && parentSeparator >= 0
+            && builtToolFiles.Any(x => string.Equals(x.Folder, path[..(parentSeparator + 1)], StringComparison.OrdinalIgnoreCase) && string.Equals(x.Name, name[..^satelliteSuffix.Length], StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool IsRaisedWithPackage(Package basePackage, Package package, PackageDependency baseDependency, PackageDependency dependency, DependencyChange change, PackageComparisonOptions options)
+    {
+        // A package of the same repository is released with the same version, so a dependency on it follows the version of the package and tells nothing of its own.
+        // One that is raised to a new major version is compared as any other, as what its API changed tells consumers of the API of this package,
+        // and so is one whose range changed besides its lowest version, such as one that was pinned or given an upper bound.
+        return change == DependencyChange.RaisedWithinMajor
+            && options.SharedVersionPackageIds.Contains(dependency.Id)
+            && baseDependency.VersionRange is { MinVersion: { } baseVersion } baseRange && baseVersion.Equals(basePackage.Version)
+            && dependency.VersionRange is { MinVersion: { } version } range && version.Equals(package.Version)
+            && GetFollowingKind(baseRange) is { } kind && kind == GetFollowingKind(range);
+    }
+
+    private static bool? GetFollowingKind(VersionRange range)
+    {
+        // A range that follows the version of the package is the version and up (false) or exactly the version (true). One with an upper bound of its own does not follow it.
+        if (!range.IsMinInclusive)
+        {
+            return null;
+        }
+
+        return !range.HasUpperBound ? false : range.IsMaxInclusive && range.MinVersion != null && range.MinVersion.Equals(range.MaxVersion) ? true : null;
     }
 
     private static DependencyChange? GetChange(PackageDependency before, PackageDependency after)
@@ -280,10 +356,11 @@ public static class PackageComparer
         return false;
     }
 
-    private static void CompareFiles(Package basePackage, Package package, FindingList findings)
+    private static void CompareFiles(Package basePackage, Package package, FindingList findings, PackageComparisonOptions options)
     {
-        var baseFiles = basePackage.Files.ToDictionary(x => x.Path, x => x.Hash, StringComparer.OrdinalIgnoreCase);
-        var files = package.Files.ToDictionary(x => x.Path, x => x.Hash, StringComparer.OrdinalIgnoreCase);
+        var builtToolFiles = GetBuiltToolFiles(package, options.ToolAssembliesWithComparedSources);
+        var baseFiles = basePackage.Files.Where(x => !IsBuiltToolFile(x.Path, builtToolFiles)).ToDictionary(x => x.Path, x => x.Hash, StringComparer.OrdinalIgnoreCase);
+        var files = package.Files.Where(x => !IsBuiltToolFile(x.Path, builtToolFiles)).ToDictionary(x => x.Path, x => x.Hash, StringComparer.OrdinalIgnoreCase);
         foreach (var path in baseFiles.Keys.Union(files.Keys, StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal))
         {
             var change = !files.TryGetValue(path, out var hash) ? PackedFileChange.Removed : !baseFiles.TryGetValue(path, out var baseHash) ? PackedFileChange.Added : hash == baseHash ? (PackedFileChange?)null : PackedFileChange.Changed;

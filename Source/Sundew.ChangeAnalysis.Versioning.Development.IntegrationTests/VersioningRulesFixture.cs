@@ -18,7 +18,7 @@ public class VersioningRulesFixture
 {
     // The rules that say nothing about the public API of an assembly: the ones for packages, dependencies and target frameworks,
     // and the ones for changes that leave the public API as it is. They are not found by comparing two assemblies.
-    private static readonly string[] RulesOutsideOfTheApi = ["MA01", "MA04", "MI01", "MI02", "PA01", "PA02", "PA04", "PA07", "PA08", "PA09", "PA10", "NO01", "NO02"];
+    private static readonly string[] RulesOutsideOfTheApi = ["MA01", "MA04", "MI01", "MI02", "MI21", "MA51", "PA01", "PA02", "PA04", "PA07", "PA08", "PA09", "PA10", "PA11", "NO01", "NO02", "NO03"];
 
     // The rules for what identifies an assembly, which have tests of their own.
     private static readonly string[] RulesOfAssemblies = ["MA02", "MA03"];
@@ -28,12 +28,12 @@ public class VersioningRulesFixture
     {
         var ids = VersioningRules.All.Select(x => x.Id).ToList();
 
-        ids.Should().OnlyHaveUniqueItems().And.HaveCount(82);
+        ids.Should().OnlyHaveUniqueItems().And.HaveCount(86);
         ids.Should().Equal(
-            Enumerable.Range(1, 50).Select(x => $"MA{x:00}")
-                .Concat(Enumerable.Range(1, 20).Select(x => $"MI{x:00}"))
-                .Concat(Enumerable.Range(1, 10).Select(x => $"PA{x:00}"))
-                .Concat(Enumerable.Range(1, 2).Select(x => $"NO{x:00}")));
+            Enumerable.Range(1, 51).Select(x => $"MA{x:00}")
+                .Concat(Enumerable.Range(1, 21).Select(x => $"MI{x:00}"))
+                .Concat(Enumerable.Range(1, 11).Select(x => $"PA{x:00}"))
+                .Concat(Enumerable.Range(1, 3).Select(x => $"NO{x:00}")));
     }
 
     [Test]

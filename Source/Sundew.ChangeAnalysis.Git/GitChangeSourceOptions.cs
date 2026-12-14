@@ -25,8 +25,8 @@ public sealed record GitChangeSourceOptions
     public string GitExecutable { get; init; } = "git";
 
     /// <summary>
-    /// Gets the extensions of the files whose text is read from the repository. By default that is the C# files,
-    /// because their text is what the analysis compares. Every other changed file is reported with its path only.
+    /// Gets the extensions of the files whose text is read from the repository. By default that is the C# files, whose declarations the analyses compare,
+    /// and the MSBuild files, whose elements tell a change that MSBuild reads from one of comments. Every other changed file is reported with its path only.
     /// </summary>
-    public ValueArray<string> TextFileExtensions { get; init; } = new[] { ".cs" };
+    public ValueArray<string> TextFileExtensions { get; init; } = new[] { ".cs", ".csproj", ".vbproj", ".fsproj", ".proj", ".props", ".targets" };
 }

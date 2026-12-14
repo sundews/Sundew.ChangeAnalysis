@@ -9,6 +9,7 @@ namespace Sundew.ChangeAnalysis.Git;
 
 using System;
 using System.Collections.Generic;
+using System.Formats.Tar;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -24,8 +25,9 @@ using Sundew.ChangeAnalysis.Changes;
 /// so the commits do not have to be the ones that are checked out.
 /// The changes say what they are relative to: the commit that each selection starts from, and the name it was asked for or found by.
 /// It runs the git command line, which therefore has to be installed.
+/// It also writes the files of a base of its changes, from an archive of its commit, see <see cref="WriteTreeAsync"/>.
 /// </summary>
-public sealed class GitChangeSource : IChangeSource
+public sealed class GitChangeSource : IChangeSource, ITreeSource
 {
     private const string Head = GitCommitRange.Head;
     private const string BlobType = "blob";
@@ -102,6 +104,113 @@ public sealed class GitChangeSource : IChangeSource
         }
 
         return R.Success(new ChangeSet(fileChanges.ToValueArray(), bases.ToValueArray()) { RootDirectory = root });
+    }
+
+    /// <summary>
+    /// Writes the files of the commit of a base into a directory, as <c>git archive</c> gives them: the files that git tracks, without the contents of submodules,
+    /// and without the files that <c>.gitattributes</c> marks with <c>export-ignore</c>. A symbolic link that cannot be created is left out.
+    /// </summary>
+    /// <param name="changeBase">The base, whose id is that of a commit or a tree.</param>
+    /// <param name="directory">The directory.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The number of files that were written, or a <see cref="GitError"/> that tells why they could not be written.</returns>
+    public async ValueTask<R<int, ChangeSourceError>> WriteTreeAsync(ChangeBase changeBase, string directory, CancellationToken cancellationToken = default)
+    {
+        var executable = GitExecutable.Find(this.options.GitExecutable);
+        if (executable == null)
+        {
+            return R.Error<ChangeSourceError>(GitError._GitNotFound(this.options.GitExecutable));
+        }
+
+        // A revision that starts with a dash would be taken for an option.
+        if (changeBase.Id.StartsWith('-'))
+        {
+            return R.Error<ChangeSourceError>(GitError._UnknownRevision(changeBase.Id));
+        }
+
+        // Git archives the directory it runs in, so it runs in the root of the repository.
+        var rootResult = await new GitCommandLine(executable, this.repositoryPath).RunAsync(null, cancellationToken, "rev-parse", "--show-toplevel").ConfigureAwait(false);
+        if (!rootResult.TryGet(out var rootCommandResult, out var rootError))
+        {
+            return R.Error<ChangeSourceError>(rootError);
+        }
+
+        if (rootCommandResult.ExitCode != 0)
+        {
+            return R.Error<ChangeSourceError>(GitError._NotARepository(this.repositoryPath));
+        }
+
+        var fullDirectory = Path.GetFullPath(directory);
+        var fileCount = 0;
+        try
+        {
+            Directory.CreateDirectory(fullDirectory);
+            var result = await new GitCommandLine(executable, Path.GetFullPath(rootCommandResult.GetText().Trim())).StreamAsync(
+                async (stream, token) => fileCount = await ExtractAsync(stream, fullDirectory, token).ConfigureAwait(false),
+                cancellationToken,
+                "archive",
+                "--format=tar",
+                changeBase.Id).ConfigureAwait(false);
+            if (!result.TryGet(out var commandResult, out var error))
+            {
+                return R.Error<ChangeSourceError>(error);
+            }
+
+            return commandResult.ExitCode == 0 ? R.Success(fileCount) : R.Error<ChangeSourceError>(commandResult.ToError());
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or UnauthorizedAccessException or FormatException)
+        {
+            return R.Error<ChangeSourceError>(GitError._TreeNotWritten(changeBase.Id, fullDirectory, exception.Message));
+        }
+    }
+
+    private static async Task<int> ExtractAsync(Stream archive, string directory, CancellationToken cancellationToken)
+    {
+        // The entries are read as git writes them, and each file is written where its path below the directory says, which no path may leave.
+        var root = Path.EndsInDirectorySeparator(directory) ? directory : directory + Path.DirectorySeparatorChar;
+        var fileCount = 0;
+
+        // The archive is left open for git to write its padding to, which is read after the last entry.
+        await using var reader = new TarReader(archive, leaveOpen: true);
+        while (await reader.GetNextEntryAsync(false, cancellationToken).ConfigureAwait(false) is { } entry)
+        {
+            if (entry.EntryType is not (TarEntryType.Directory or TarEntryType.RegularFile or TarEntryType.V7RegularFile or TarEntryType.SymbolicLink))
+            {
+                continue;
+            }
+
+            var path = Path.GetFullPath(Path.Combine(root, entry.Name));
+            if (!path.StartsWith(root, StringComparison.Ordinal))
+            {
+                throw new InvalidDataException($"The archive has the path '{entry.Name}', which is outside of the directory.");
+            }
+
+            if (entry.EntryType == TarEntryType.Directory)
+            {
+                Directory.CreateDirectory(path);
+                continue;
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if (entry.EntryType == TarEntryType.SymbolicLink)
+            {
+                try
+                {
+                    File.CreateSymbolicLink(path, entry.LinkName);
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    // Windows only lets a user with the right create symbolic links, and a link is rarely what a project needs to be read.
+                }
+
+                continue;
+            }
+
+            await entry.ExtractToFileAsync(path, true, cancellationToken).ConfigureAwait(false);
+            fileCount++;
+        }
+
+        return fileCount;
     }
 
     private static async Task<R<string, GitError>> ResolveCommitAsync(GitCommandLine git, string revision, CancellationToken cancellationToken)

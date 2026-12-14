@@ -386,7 +386,7 @@ Several selections are added up, so the changes of individual commits can be ana
 var changeSource = new GitChangeSource(repositoryPath, new GitCommit("4f2a91c"), new GitCommit("9d03b7e"));
 ```
 
-A change carries the text of the file before and after it, which is read from the objects of the repository. The commits therefore do not have to be the ones that are checked out.
+A change carries the text of the file before and after it, which is read from the objects of the repository, for C# sources and MSBuild files (`.csproj`, `.props`, `.targets` and the like, `GitChangeSourceOptions.TextFileExtensions`). Other files only have their path. The commits therefore do not have to be the ones that are checked out.
 The assemblies describe the files as they were built, though, so the changes of the working tree are the ones that fit them exactly.
 The git executable is looked for in the directories of the `PATH` only (`GitChangeSourceOptions.GitExecutable` can give its path).
 The `ChangeSet` says what its changes are relative to: its `Bases` have the commit that each selection starts from, and the name it was asked for or found by, such as the tag of the release.
@@ -419,12 +419,14 @@ dotnet tool install --global Sundew.ChangeAnalysis.Versioning.Tool
 ```
 
 ```
-sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--baseline <path>] [--base <kind>] [--plugins <paths>] [--below-one <mode>] [--result <file>]
+sva --packages <path> [--projects <path>] [--since [<source>#]<value>] [--repository <path>] [--baseline <path>] [--base <kind>] [--plugins <paths>] [--below-one <mode>] [--result <file>]
+sva --projects <path> [--since [<source>#]<value>] [--repository <path>] [--plugins <paths>] [--below-one <mode>] [--result <file>]
 ```
 
 | Option | |
 | --- | --- |
-| `--packages` | The packages to compare: a `.nupkg` file, a folder of `.nupkg` files such as the output of `dotnet pack`, or the folder of an extracted package. The symbol package (`.snupkg`) beside a `.nupkg` file is read for its debug information. The files that are read are not changes of the sources, wherever they are. Required. |
+| `--packages` | The packages to compare: a `.nupkg` file, a folder of `.nupkg` files such as the output of `dotnet pack`, or the folder of an extracted package. The symbol package (`.snupkg`) beside a `.nupkg` file is read for its debug information. The files that are read are not changes of the sources, wherever they are. At least one of `--packages` and `--projects` is required. |
+| `--projects` | The projects of the repository: a solution (`.slnx` or `.sln`), a project file (`.csproj`, `.fsproj` or `.vbproj`), or a folder, whose project files below it are taken, except in `bin`, `obj` and hidden folders. Without `--packages`, the bump is [predicted from the projects](#predicting-the-bump-before-the-build) before the build; with it, a package that the base packed and no project packs any more [was removed](#a-package-that-was-removed) (MA51), and a packed project without a package among `--packages` gives a warning. `--baseline` and `--base` are only for packages. |
 | `--since` | What the changes are relative to, for the change source named before the `#`. Default: `tag:v.*`, the last release. `git`, the default source, takes `tag:<pattern>`, the latest tag that matches on the history of the checked out commit and is not a prerelease; `commit:<revision>`, that commit; or a revision, where its history and that of the checked out commit part. The version in the name of a tag, from its first number that is followed by a dot, such as `17.0.0` in `v.17.0.0` or `1.0.0` in `Http2-v1.0.0`, is that of the release. A revision such as `HEAD~1` names no release. |
 | `--repository` | A path inside the repository that the packages were built from, also through a symbolic link. Default: the current directory. |
 | `--baseline` | The packages that consumers have, in the same forms as `--packages`. Default: the packages of the version of the tag, see [Where the release comes from](#where-the-release-comes-from). Without `--since`, only the packages are compared and git plays no part. A package of the global packages folder, such as `~/.nuget/packages/shop/1.4.0`, is the folder of an extracted package. |
@@ -434,7 +436,7 @@ sva --packages <path> [--since [<source>#]<value>] [--repository <path>] [--base
 | `--result` | Also writes the result to this file as JSON: the bump, and the level and the findings of each package with their files and lines. |
 
 The packages are paired by id, and each package is compared with its baseline. The bump that the version needs goes to the standard output on its own, `major`, `minor`, `patch` or `none`, and nothing else does,
-so that what computes the version, such as a build step, can use it as it is. It is the highest bump of all packages, because the packages of a repository share their version,
+so that what computes the version, such as a build step, can use it as it is. It is the highest bump of all packages, and at least the one that a minor change needs when a package was added to them (MI21), because the packages of a repository share their version,
 and it is the level of the changes, one level less below 1.0 unless `--below-one strict` is given. The findings go to the standard error, with the file and the line of the declaration they are about when the changes of the sources say so:
 
 ```
@@ -448,9 +450,12 @@ Shop 2.0.0 against 1.4.0: major changes.
 Versioning: the changes are major and need a major bump, from 1 package compared with the baseline.
 ```
 
-A package without a package in the baseline is a first release: it has no level, and when no package has a baseline, nothing is written to the standard output.
+A package without a package in the baseline is a first release: it has no level of its own. Next to packages that were released before, which share their version with it, it is a minor change of the repository (MI21), because the release has more than the last one.
+That takes knowing that it is new: from the changes of the sources, or from a release whose packages are found, which it is not among. A package that is only missing from a baseline that is given, without `--since`, may be one that was not given, so it has no level.
+When no package has a baseline, nothing is written to the standard output.
 The exit code is 0 when the comparison ran, and 1 with an error (SVA1001) when it could not run or its result could not be written, such as for a path that does not exist, a NuGet.Config file that is not valid, or a release whose packages are not found.
-The versions of the packages play no part, besides telling a version below 1.0: `sva` tells the bump, and what sets the version applies it.
+`sva` tells the bump, and what sets the version applies it. The versions of the packages only tell a version below 1.0, a dependency on a package of the same release that follows its version (NO03),
+and the version that the build of a tool writes into its `.deps.json`.
 
 ### Where the release comes from
 The base of the changes is the latest release tag, `v.` and the version by default, so a repository that is released needs no option. The version in its name says which packages consumers have,
@@ -489,9 +494,17 @@ A changed file belongs to the assemblies whose debug information names it, or th
 * **A file whose text is not known** on a side of the change, such as one that a change source plugin gives without it, is a patch change (PA02), and a warning says that it is not analyzed.
 * **A file whose declarations did not change**, because only whitespace, comments or code that the preprocessor symbols leave out changed, is no change (NO01).
 * **The project file and the build files** that a shipped project is built with, `.props` and `.targets` files in its directory or above it, are a patch change (PA09), and a warning says that what they change besides what the packages show is not analyzed.
+  One in which only comments or whitespace changed, so its elements are the same, is no change (NO01).
   A build file in a directory that no project is in, such as `eng/Versions.props`, is taken to be imported by all shipped projects. One in the directory of a project, such as `build/Shop.targets`, belongs to that project, and one for projects that no package ships is no change (NO02).
-* **Resources** (`.resx`) of a shipped project are a patch change (PA10). Other files in the directory of a shipped project are named in a warning: what they change is not analyzed, and what is packed is compared with the package.
+* **Resources** (`.resx`) of a shipped project are a patch change (PA10).
+* **Files that a package packs**, such as a README of the repository, are those with the content of a file of the package. Against a release they are compared as files of the package (PA07), and against the sources they are a patch change of the package (PA07).
+* **Other files in the directory of a shipped project**, such as data files that the build reads or copies, are a patch change (PA11), and a warning says that what they change is not analyzed.
+* **A directory with the sources of a shipped assembly that changed as a whole**, such as a submodule whose commit changed, is a patch change (PA11) that is not analyzed.
 * **Files that no package ships**, such as tests, samples and the files of the repository, are no change (NO02).
+
+A .NET tool has the debug information of its assemblies in `tools/`, so the changes of its sources are found like those of a library. Its API is no contract, though, so they are patch changes,
+and its command line is not compared, see [What is compared](#what-is-compared).
+A tool is new by the assemblies that its commands run, as its `DotnetToolSettings.xml` names them, not by the assemblies of the repository that it brings along.
 
 An assembly without debug information is taken to be built from the files in the directory of its project, which is found by the name of the assembly, and a warning says so.
 
@@ -505,8 +518,13 @@ So a framework that is replaced by a compatible one, such as `net8.0` by `netsta
   A dependency whose types are in the public API and that is raised to a new major version has its two versions compared as well: it is a major change (MA04) when the public API of the dependency has major changes, or when either version is not found,
   because code that uses those types compiles against the new major version. A major version that follows something else than the API, such as the version of .NET for Microsoft.Bcl.AsyncInterfaces, is then no major change.
   Other dependencies that are added, removed, lowered or raised to a new major version are minor changes (MI02), and one that is raised within its major version is a patch change (PA08), as is any change of a dependency that only the build uses.
+  A dependency on another package of the same release, which shares the version, and that is raised from the version of the base to the new version within its major version, is no change (NO03): it follows the version and tells nothing of its own.
   A dependency that is raised to a new major version and is not a major change gives a warning: a consumer that uses it as well gets that version.
 * **Other files and the metadata**, such as the README, the documentation files and the description, are compared by their content: a difference is a patch change (PA07). The commit of the repository is not compared, because it differs in every build.
+  What differs between two builds of the same sources is not a difference: the line endings of text files other than scripts, the order of the members of a documentation file,
+  and the versions of the projects of a tool in its `.deps.json`, where a raised dependency still shows.
+  The assemblies of a tool that its build compiled differ in every build: when the changes of the sources are compared as well, they tell what changed in the assemblies whose debug information names sources in the repository,
+  and those assemblies, with their debug information and satellite assemblies, are not compared as files. Other assemblies of a tool are, and without the changes of the sources, such as with `--baseline` alone, all are, so every release of a tool is a patch change.
 
 The assemblies of the dependencies tell their types apart. They are looked for among the packages on the same side, so that the packages of a repository find each other, in the global packages folder, `NUGET_PACKAGES` or `~/.nuget/packages`,
 and, unless only packages are compared, in the NuGet sources of the repository. A type of a dependency that is not found is compared by its name, and the dependency is taken to have one assembly of its id.
@@ -519,6 +537,81 @@ and without them, with `--baseline` alone, a package base cannot.
 ### The bump
 The bump is the least that the changes need. A bump above it is always allowed, and that is how a change of behavior is expressed, which the comparison cannot see.
 Below 1.0, Semantic Versioning allows anything, and by default a major change needs a minor bump and a minor change a patch bump.
+
+### A package that was removed
+A package that the release had and that the repository does not pack any more was removed: its project was deleted, made not packable (`IsPackable` false, or a test project), or packs another id now.
+Its consumers get no new version of it, and the packages that share the version with it lose one, so it is a major change of the repository (MA51), one level less below 1.0 unless `--below-one strict` is given.
+That takes the projects: with `--projects`, they are evaluated as they are and as they were at the base, see below, and a package of the base that no project packs now and that `--packages` does not have was removed.
+With `--baseline` and without `--since`, there is no base to evaluate, so a package of the baseline that neither `--packages` has nor a project packs is the one that was removed.
+
+### Predicting the bump before the build
+With `--projects` and without `--packages`, `sva` tells the bump before anything is built, so that the build is given its version and runs once:
+
+```powershell
+sva --projects Source/Shop.slnx --result prediction.json
+```
+
+```
+The changes since v.1.4.0 (9d0e8b1): 2 changed files.
+Shop against its project at v.1.4.0 (9d0e8b1): patch changes.
+  PA01 patch: The method 'Shop.Order.Send' changed, and the public API is not compared before the build: sva --packages compares it after the build. (Shop.dll, net10.0) at Source/Shop/Order.cs(18)
+  The public API was not compared: sva --packages compares it after the build, which tells whether these changed declarations changed it: Shop.Order.Send.
+Versioning: the changes are patch and need a patch bump, from 1 package compared with its project at the base.
+The next version is 1.4.1.
+Sundew.ChangeAnalysis.Versioning : warning SVA1003: The bump is predicted from the projects before the build, without the public API, which takes the assemblies: ...
+patch
+```
+
+How it works:
+* **The projects are evaluated, not built.** MSBuild reads each project with `dotnet msbuild <project> -getProperty:... -getItem:...` in the `Release` configuration, without a restore and without the files that a restore writes into `obj`,
+  in the directory of the project, several at a time. A project that targets several frameworks is evaluated for each of them as well, and the projects that a packed project references are evaluated for their package ids.
+  A project that MSBuild cannot evaluate fails the run (SVA1001) with its output, because a bump from a part of the projects could be too low.
+* **The base is a copy.** The files of the repository at the base of `--since`, the latest release tag by default, are written into a temporary folder with `git archive` and evaluated there; the folder is deleted afterwards.
+  The copy is evaluated with the SDK that the repository chooses now: its `global.json` files replace those of the base, and a `Directory.Build.props`, `Directory.Build.targets`, `Directory.Packages.props` or `global.json` that MSBuild finds above the repository is copied above the copy.
+  A warning says so, as it does when the repository has submodules, which the copy does not have, or files marked `export-ignore`. A change source plugin gives the files of its base by implementing `ITreeSource`, and without it `--projects` is an error.
+  The projects at the base are found by the same path. A solution that was not there, but in the other format, such as `Shop.sln` for `Shop.slnx`, is that solution.
+  Otherwise, such as for a solution that was added since, the projects at the base are those of the path now that were there then, by their paths, which a warning says:
+  which other projects the base packed is then not known, and none of them is counted as removed.
+  Without a release tag, every packed project is a first release, and nothing is written to the standard output.
+* **Each packed project is a package** as `dotnet pack` would make it: its `PackageId`, its frameworks without assemblies (none for a .NET tool, whose command line is a contract that is not compared), the dependencies of each framework
+  (package references with their versions, Central Package Management and `VersionOverride` included, without those whose assets are all private and those that the framework prunes, as the SDK tells for .NET 10 and later;
+  references to packed projects at the version that the packages share; and framework references),
+  the files that it packs with their paths in the package and their content, the documentation file when one is generated, and the metadata of its manifest.
+  Both sides have the version of the release, so that the packages of the repository that depend on each other compare equal.
+  A test project is not packed: one that sets `IsTestProject`, and one that references a package that makes it one once it is restored, such as `Microsoft.NET.Test.Sdk`, `TUnit`, `xunit`, `MSTest` or `NUnit3TestAdapter`,
+  since the props of those packages are not imported without a restore. A test project that sets `IsPackable` to `true` is taken to be not packed as well.
+* **What is compared** is what [packages are compared by](#what-is-compared), except the public API, which takes the assemblies: frameworks (MA01, MI01), dependencies (MI02, PA08), packed files and metadata (PA07), and added (MI21) and removed (MA51) packages.
+  The changes of the sources tell what changed without changing the API, as for packages, with the preprocessor symbols of each framework: those that the project defines, those that the SDK defines for the framework and its platform,
+  such as `WINDOWS`, `WINDOWS7_0` and `WINDOWS7_0_OR_GREATER` for `net8.0-windows`, and `RELEASE` and `TRACE`.
+  A changed declaration is taken to leave the public API as it is: it is a patch change, and the result lists it among the declarations that the build may find to change the API.
+  A change of a documentation comment is a patch change (PA07) when the project generates a documentation file, which it changes.
+  A dependency that is raised to a new major version is a minor change (MI02), and a warning says that the build may find it to be major (MA04), when its types are in the public API.
+* **The declared version is a floor.** A project whose `Version` (or `PackageVersion`) changed since the base and is a bump from the version of the release, such as `2.0.0` after `1.4.0`, raises the bump to that level,
+  so that a major version that was raised by hand is what the release gets. Without a version in the name of the base, the version that the project declared at the base is compared instead.
+  A version that did not change is not a floor: a project that declares none has the default of the SDK, `1.0.0`, on both sides, as one whose version the build sets, such as from a tag.
+  The floor is the level of the version as it is written, which `--below-one` does not shift: `1.0.0` after `0.3.0` is a major bump.
+
+What a prediction does not see, and the packages of the build do: the public API of the assemblies, so a member that was removed or a signature that changed is not a major change until the packages are compared;
+the code that source generators write; and what is packed from the output of the build, such as the assemblies of analyzers, source generators and MSBuild tasks, or what targets add to the package during `dotnet pack`.
+A project that packs such files, such as with `IncludeBuildOutput` false and items packed from its output, has them without their content, because they are not there before the build, so their changes are not seen.
+
+#### One build in CI
+The prediction gives the build its version, and the packages of the build verify it before the release, so that the build runs once:
+
+```powershell
+# 1. Predict the bump and the next version from the projects.
+sva --projects Source/Shop.slnx --result prediction.json
+$version = (Get-Content prediction.json | ConvertFrom-Json).nextVersion
+
+# 2. Build, test and pack once with that version, such as with -p:Version=$version or spt stage-build --version-format $version.
+dotnet pack Source/Shop.slnx -c Release -p:Version=$version -o artifacts
+
+# 3. Verify the bump with the packages of the build before anything is pushed or tagged.
+sva --packages artifacts --projects Source/Shop.slnx
+```
+
+When the bump of step 3 is higher than the predicted one, such as when the public API has a major change, the version that was built is too low: build again with the version of the verified bump, or fail the release.
+Otherwise, tag and publish the version that was built.
 
 ### The result file
 
@@ -561,8 +654,11 @@ Below 1.0, Semantic Versioning allows anything, and by default a major change ne
 * `subject`: the documentation comment id of a symbol, the name of a declaration, or the framework, assembly, dependency, file or metadata element that a finding is about.
 * `location`: the file and the line of a finding, relative to the root of the repository; `isBeforeChange` when the line is one of the file before the change, as for what was removed. The line is 0 for a file as a whole.
 * `notes`: what could not be compared, such as an assembly that could not be read or a project file that changed; at the end, what the comparison of the sources could not look at for the repository as a whole, such as a build file that several projects share.
-* `packagesWithoutBaseline` and `baselinePackagesNotFound`: the packages that could not be paired.
-* `unshippedFiles` and `unanalyzedFiles`: the changed files that no package ships, and those in the directories of shipped projects whose effect is not analyzed.
+* `packagesWithoutBaseline` and `baselinePackagesNotFound`: the packages that could not be paired. A package without a baseline that is known to be added has the `rule` MI21 and its `level`.
+* `unshippedFiles` and `unanalyzedFiles`: the changed files that no package ships, and the changed paths of what shipped assemblies are built from whose effect is not analyzed (PA11).
+* With `--projects`: `prediction`, `true` when the bump was predicted from the projects without packages; `baseVersion`, the version in the name of the base, or `null`; `declaredLevel`, the level that the versions of the projects declare in a prediction, or `null`;
+  `nextVersion`, the version of the base raised by the bump, or `null` when it has none or nothing needs a bump; and `removedPackages`, each with its `id`, `version`, `rule` MA51, `level` and `reason`.
+  A package that was made from its project has the `base` `project`, `apiCompared` `false`, and the `changedDeclarations` that the build may find to change the public API.
 
 ## The level of a change
 `Sundew.ChangeAnalysis.Versioning` tells what a change means for the version of a package: is it a major, a minor or a patch change?

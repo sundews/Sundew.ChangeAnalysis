@@ -55,10 +55,12 @@ public static class SourceBaseComparer
         var findings = new PackageComparer.FindingList();
         var resolvers = new Dictionary<string, ReferenceResolver>(PathComparer);
         var hasBuildFileChange = sourceChanges?.Changes.Any(x => x.Rule == VersioningRules.BuildFileChanged) == true;
-        var assemblyNames = package.Frameworks.SelectMany(x => x.Assemblies).Select(x => x.Name).Concat(package.DebugInformation.Select(x => x.Name)).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase);
+
+        // The public API of the assemblies of a tool is no contract of the package, so they are not compiled: the changes of their sources are told by SourceComparer.
+        var assemblyNames = package.Frameworks.SelectMany(x => x.Assemblies).Select(x => x.Name).Concat(package.DebugInformation.Where(x => !x.IsTool).Select(x => x.Name)).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase);
         foreach (var name in assemblyNames)
         {
-            var debugInformation = package.DebugInformation.Where(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase) && x.CompilationInputs.CanCompile).ToList();
+            var debugInformation = package.DebugInformation.Where(x => !x.IsTool && string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase) && x.CompilationInputs.CanCompile).ToList();
             if (debugInformation.Count == 0)
             {
                 notes.Add($"{package} has no debug information that records how {name} was compiled, so its sources are not compiled and its public API is not compared.");

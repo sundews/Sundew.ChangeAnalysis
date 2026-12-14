@@ -16,7 +16,7 @@ using Sundew.Base.Collections.Immutable;
 /// </summary>
 /// <param name="Packages">The changes of each package, in the order the packages were given.</param>
 /// <param name="UnshippedFiles">The changed files that no package ships and that no shipped project builds with, such as tests (NO02), relative to the root of the repository.</param>
-/// <param name="UnanalyzedFiles">The changed files in the directories of shipped projects whose effect is not analyzed, such as a file that a project embeds, relative to the root of the repository.</param>
+/// <param name="UnanalyzedFiles">The changed paths of what shipped assemblies are built from whose effect is not analyzed (PA11), such as a file that a project embeds or a submodule, relative to the root of the repository.</param>
 /// <param name="Notes">What the comparison could not look at for the repository as a whole, such as a build file that several projects share.</param>
 public sealed record SourceComparison(ValueArray<PackageSourceChanges> Packages, ValueArray<string> UnshippedFiles, ValueArray<string> UnanalyzedFiles, ValueArray<string> Notes)
 {

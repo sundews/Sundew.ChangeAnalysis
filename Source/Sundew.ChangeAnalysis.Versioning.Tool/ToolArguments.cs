@@ -18,7 +18,7 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <summary>
 /// The arguments of the tool.
 /// </summary>
-/// <param name="PackagesPath">The packages that are compared: a .nupkg file, a folder of .nupkg files, or the folder of an extracted package.</param>
+/// <param name="PackagesPath">The packages that are compared: a .nupkg file, a folder of .nupkg files, or the folder of an extracted package; or <c>null</c> to predict the bump from the projects, see <see cref="ProjectsPath"/>.</param>
 /// <param name="BaselinePath">The packages that consumers have, in the same forms, or <c>null</c> to get the packages of the version of the base of the changes.</param>
 /// <param name="Since">What the changes of the sources are relative to, as it was given, or <c>null</c> when it was not given.</param>
 /// <param name="RepositoryPath">A path inside the repository that the packages were built from.</param>
@@ -26,21 +26,25 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <param name="VersionsBelowOne">What a version below 1.0 needs.</param>
 /// <param name="ResultFilePath">The path of the file the result is written to, or <c>null</c> to write no file.</param>
 /// <param name="Base">What the packages are compared with when no baseline is given, or <c>null</c> for the packages of the release when the base of the changes has a version in its name, and its sources otherwise.</param>
+/// <param name="ProjectsPath">The projects of the repository that MSBuild evaluates: a solution (.slnx or .sln), a project file, or a folder; or <c>null</c> when they are not evaluated.
+/// Without <see cref="PackagesPath"/>, the bump is predicted from them before the build; with it, they tell which packages were removed.</param>
 internal sealed record ToolArguments(
-    string PackagesPath,
+    string? PackagesPath,
     string? BaselinePath,
     string? Since,
     string RepositoryPath,
     ImmutableArray<string> PluginPaths,
     VersionsBelowOne VersionsBelowOne,
     string? ResultFilePath,
-    BaseKind? Base = null)
+    BaseKind? Base = null,
+    string? ProjectsPath = null)
 {
     /// <summary>
     /// The description of the arguments.
     /// </summary>
     public const string Usage = """
         Usage: sva --packages <path> [options]
+               sva --projects <path> [options]
 
         Tells whether the changes since the last release are major, minor or patch changes, and writes the bump of the version that they need on its own
         to the standard output: major, minor, patch, or none when nothing that is shipped changed.
@@ -49,8 +53,18 @@ internal sealed record ToolArguments(
         what changed without changing the API, through the debug information of the packages (a .snupkg beside each .nupkg, or embedded): a changed
         declaration is a patch change, and a change of comments or formatting, or of files that no package ships, is none.
         What a package has besides its API, such as the command line of a tool, is not compared.
+        With --projects and without --packages, the bump is predicted before the build: MSBuild evaluates the projects as they are and as they were at the
+        base of --since, without restoring or building them, and what they would pack is compared, without the public API, which the build tells.
+        A package that was packed at the base and is not anymore was removed, which is a major change (MA51).
 
           --packages <path>             The packages to compare: a .nupkg file, a folder of .nupkg files, or the folder of an extracted package.
+          --projects <path>             The projects of the repository: a solution (.slnx or .sln), a project file (.csproj, .fsproj or .vbproj), or a
+                                        folder, whose project files below it are taken, except in bin, obj and hidden folders. Without --packages, the
+                                        bump is predicted from them: a project that is packed is compared with the one at the base of --since, copied
+                                        from the repository into a temporary folder; a <Version> that was changed since and is a bump from the
+                                        version of the release raises the bump to at least that bump.
+                                        With --packages, the packages are compared, and a package that the base packed and no project packs now was
+                                        removed (MA51). At least one of --packages and --projects is required.
           --since [<source>#]<value>    What the changes are relative to, for the change source named before the #. Default: tag:v.*, the last release.
                                         git, the default source, takes tag:<pattern>, the latest tag that matches on the history of the checked out
                                         commit and is not a prerelease; commit:<revision>, that commit; or a revision, where its history and that of the
@@ -86,12 +100,18 @@ internal sealed record ToolArguments(
     private const string BelowOneOption = "--below-one";
     private const string ResultOption = "--result";
     private const string BaseOption = "--base";
+    private const string ProjectsOption = "--projects";
     private const char PathSeparator = ';';
 
     /// <summary>
     /// Gets a value indicating whether the changes of the sources are compared too, which they are unless the baseline was given without <c>--since</c>.
     /// </summary>
     public bool ComparesSources => this.Since != null || this.BaselinePath == null;
+
+    /// <summary>
+    /// Gets a value indicating whether the bump is predicted from the projects, before the build: the projects are given without the packages.
+    /// </summary>
+    public bool IsPrediction => this.PackagesPath == null && this.ProjectsPath != null;
 
     /// <summary>
     /// Gets the scheme of the change source and what the change source is given.
@@ -113,10 +133,11 @@ internal sealed record ToolArguments(
         var versionsBelowOne = VersionsBelowOne.Shifted;
         string? resultFilePath = null;
         BaseKind? baseKind = null;
+        string? projectsPath = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var option = arguments[index];
-            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption))
+            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption or ProjectsOption))
             {
                 return R.Error($"The option '{option}' is not known.");
             }
@@ -131,6 +152,9 @@ internal sealed record ToolArguments(
             {
                 case PackagesOption:
                     packagesPath = value;
+                    break;
+                case ProjectsOption:
+                    projectsPath = value;
                     break;
                 case BaselineOption:
                     baselinePath = value;
@@ -165,9 +189,14 @@ internal sealed record ToolArguments(
             }
         }
 
-        if (packagesPath == null)
+        if (packagesPath == null && projectsPath == null)
         {
-            return R.Error($"The option '{PackagesOption}' is required.");
+            return R.Error($"At least one of the options '{PackagesOption}' and '{ProjectsOption}' is required.");
+        }
+
+        if (packagesPath == null && (baselinePath != null || baseKind != null))
+        {
+            return R.Error($"The option '{(baselinePath != null ? BaselineOption : BaseOption)}' cannot be given with '{ProjectsOption}' without '{PackagesOption}': the projects are compared with the projects at the base of '{SinceOption}'.");
         }
 
         if (baseKind != null && baselinePath != null)
@@ -175,6 +204,6 @@ internal sealed record ToolArguments(
             return R.Error($"The options '{BaseOption}' and '{BaselineOption}' cannot be given together: a baseline is what the packages are compared with.");
         }
 
-        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), versionsBelowOne, resultFilePath, baseKind));
+        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), versionsBelowOne, resultFilePath, baseKind, projectsPath));
     }
 }

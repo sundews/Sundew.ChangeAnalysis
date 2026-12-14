@@ -139,7 +139,8 @@ public class ToolFixture
             .And.Contain("  MA04 major: The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version whose public API has major changes, and its types are in the public API. (net10.0)")
             .And.Contain("Extras 1.0.0 has no package in the baseline, so it has no level: it is a first release.")
             .And.Contain("Legacy 1.0.0 of the baseline is not among the packages, so it is not compared.")
-            .And.Contain("from 2 packages compared with the baseline.");
+            .And.Contain("from 2 packages compared with the baseline.")
+            .And.NotContain("MI21");
     }
 
     [Test]
@@ -172,9 +173,12 @@ public class ToolFixture
     }
 
     [Test]
-    [Arguments("", "The option '--packages' is required.")]
-    [Arguments("--since|tag:v.*", "The option '--packages' is required.")]
+    [Arguments("", "At least one of the options '--packages' and '--projects' is required.")]
+    [Arguments("--since|tag:v.*", "At least one of the options '--packages' and '--projects' is required.")]
     [Arguments("--packages", "The option '--packages' has no value.")]
+    [Arguments("--projects", "The option '--projects' has no value.")]
+    [Arguments("--projects|a|--baseline|b", "The option '--baseline' cannot be given with '--projects' without '--packages': the projects are compared with the projects at the base of '--since'.")]
+    [Arguments("--projects|a|--base|sources", "The option '--base' cannot be given with '--projects' without '--packages': the projects are compared with the projects at the base of '--since'.")]
     [Arguments("--packages|a|--source|b", "The option '--source' is not known.")]
     [Arguments("--packages|a|--baseline|b|--below-one|loose", "The value 'loose' of '--below-one' is neither shifted nor strict.")]
     [Arguments("--packages|a|--baseline|b|--below-one|1", "The value '1' of '--below-one' is neither shifted nor strict.")]

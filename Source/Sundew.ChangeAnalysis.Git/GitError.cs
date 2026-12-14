@@ -58,4 +58,12 @@ public closed partial record GitError(string Message) : ChangeSourceError(Messag
     /// <param name="ExitCode">The exit code of git.</param>
     /// <param name="Error">What git wrote as the error.</param>
     public sealed partial record CommandFailed(string Arguments, int ExitCode, string Error) : GitError($"'git {Arguments}' failed with exit code {ExitCode}: {Error}");
+
+    /// <summary>
+    /// The files of a commit could not be written to a directory.
+    /// </summary>
+    /// <param name="Revision">The revision of the commit.</param>
+    /// <param name="Directory">The directory.</param>
+    /// <param name="Reason">Why they could not be written.</param>
+    public sealed partial record TreeNotWritten(string Revision, string Directory, string Reason) : GitError($"The files of '{Revision}' could not be written to '{Directory}': {Reason}");
 }

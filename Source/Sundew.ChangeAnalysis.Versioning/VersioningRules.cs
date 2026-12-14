@@ -271,6 +271,11 @@ public static class VersioningRules
     public static VersioningRule LayoutChanged { get; } = new("MA50", ChangeLevel.Major, "A layout attribute changes on a public struct: [StructLayout], [FieldOffset], [InlineArray].", Breaks.Binary);
 
     /// <summary>
+    /// Gets the rule for a package that is removed from packages that were released before and share their version.
+    /// </summary>
+    public static VersioningRule PackageRemoved { get; } = new("MA51", ChangeLevel.Major, "A package that was released with packages that share their version is no longer packed: its project was deleted, made not packable or packs another id.", Breaks.Binary | Breaks.Source);
+
+    /// <summary>
     /// Gets the rule for a target framework that is added.
     /// </summary>
     public static VersioningRule TargetFrameworkAdded { get; } = new("MI01", ChangeLevel.Minor, "A target framework is added.");
@@ -371,6 +376,11 @@ public static class VersioningRules
     public static VersioningRule OtherAttributeChanged { get; } = new("MI20", ChangeLevel.Minor, "Any other attribute on public API is added, removed or changed.");
 
     /// <summary>
+    /// Gets the rule for a package that is added to packages that were released before and share their version.
+    /// </summary>
+    public static VersioningRule PackageAdded { get; } = new("MI21", ChangeLevel.Minor, "A package is added to packages that were released before and share their version.");
+
+    /// <summary>
     /// Gets the rule for a body that changes.
     /// </summary>
     public static VersioningRule BodyChanged { get; } = new("PA01", ChangeLevel.Patch, "Bodies change: methods, constructors, accessors, operators, static constructors, and initializers that are not constants.");
@@ -421,6 +431,11 @@ public static class VersioningRules
     public static VersioningRule ResourcesOrUsingsChanged { get; } = new("PA10", ChangeLevel.Patch, "Embedded resources or using directives change, and the API comparison shows no difference.");
 
     /// <summary>
+    /// Gets the rule for a change of a shipped project that the analysis cannot read.
+    /// </summary>
+    public static VersioningRule UnanalyzedFileChanged { get; } = new("PA11", ChangeLevel.Patch, "A file in the directory of a shipped project that is neither a C# source nor a packed file changes, or a directory with its sources, such as a submodule. Reported as not analyzed.");
+
+    /// <summary>
     /// Gets the rule for a change that the compiler does not see.
     /// </summary>
     public static VersioningRule FormattingChanged { get; } = new("NO01", ChangeLevel.None, "Whitespace, formatting, comments that are not documentation, #region, and code that #if disables for every built framework.");
@@ -429,6 +444,11 @@ public static class VersioningRules
     /// Gets the rule for a change of files that do not ship.
     /// </summary>
     public static VersioningRule UnshippedFilesChanged { get; } = new("NO02", ChangeLevel.None, "Files outside the shipped projects: tests, benchmarks, samples, CI workflows, solution files, .editorconfig.");
+
+    /// <summary>
+    /// Gets the rule for a dependency on a package that shares the version, which changes with the version alone.
+    /// </summary>
+    public static VersioningRule DependencyRaisedWithPackage { get; } = new("NO03", ChangeLevel.None, "A dependency on a package of the same repository, which shares the version, is raised from the version of the base to the new version within the same major version.");
 
     /// <summary>
     /// Gets all rules, ordered by level from major to none and by id.
@@ -447,15 +467,15 @@ public static class VersioningRules
         ParamsRemoved, RefReturnChanged, ExtensionThisRemoved, OverloadResolutionPriorityChanged,
         TupleElementNamesChanged, TypeParametersChanged, ConstraintTightened, VarianceRemoved,
         NullabilityTightened, ObsoleteErrorOrExperimentalAdded, ConsumerWarningAdded, CompileTimeAttributeRemoved,
-        SerializationAttributeChanged, LayoutChanged, TargetFrameworkAdded, DependencyChanged,
+        SerializationAttributeChanged, LayoutChanged, PackageRemoved, TargetFrameworkAdded, DependencyChanged,
         TypeAdded, VisibilityExpanded, InheritanceOpened, InterfaceOrBaseClassAdded,
         ReadOnlyAdded, ClassBecameRecord, MemberAdded, EnumMemberAdded,
         InterfaceMemberWithImplementationAdded, OverrideReturnsMoreDerivedType, SignatureLoosened, RefReadOnlyLoosened,
         ConstraintLoosened, NullabilityLoosened, ObsoleteWarningAdded, ExperimentalApiChanged,
-        EnablingAttributeAdded, OtherAttributeChanged, BodyChanged, NonPublicChanged,
+        EnablingAttributeAdded, OtherAttributeChanged, PackageAdded, BodyChanged, NonPublicChanged,
         OverrideChanged, SameApiWrittenDifferently, ModifierWithoutEffectChanged, ToolingAttributeChanged,
-        PackedFilesChanged, DependencyRaisedWithinMajor, BuildFileChanged, ResourcesOrUsingsChanged,
-        FormattingChanged, UnshippedFilesChanged,
+        PackedFilesChanged, DependencyRaisedWithinMajor, BuildFileChanged, ResourcesOrUsingsChanged, UnanalyzedFileChanged,
+        FormattingChanged, UnshippedFilesChanged, DependencyRaisedWithPackage,
     };
 
     /// <summary>
@@ -488,6 +508,7 @@ public static class VersioningRules
             PackageDifference.DependencyAdded => DependencyChanged,
             PackageDifference.DependencyRemoved { Dependency.Kind: PackageDependencyKind.BuildOnly } => DependencyRaisedWithinMajor,
             PackageDifference.DependencyRemoved => DependencyChanged,
+            PackageDifference.DependencyChanged { Change: DependencyChange.RaisedWithPackage } => DependencyRaisedWithPackage,
             PackageDifference.DependencyChanged { Change: DependencyChange.RaisedToNewMajor, IsInPublicApi: true, DependencyApiLevel: null or ChangeLevel.Major } => ApiDependencyRaisedToNewMajor,
             PackageDifference.DependencyChanged { Change: DependencyChange.RaisedWithinMajor or DependencyChange.BuildOnlyChanged } => DependencyRaisedWithinMajor,
             PackageDifference.DependencyChanged => DependencyChanged,

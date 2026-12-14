@@ -46,4 +46,9 @@ public enum DependencyChange
     /// The dependency was only used by the build and is now compiled against.
     /// </summary>
     MadeCompiledAgainst,
+
+    /// <summary>
+    /// The dependency is a package of the same repository that shares the version of the package, and its lowest version went from the version of the base to that of the package with it, within the same major version.
+    /// </summary>
+    RaisedWithPackage,
 }

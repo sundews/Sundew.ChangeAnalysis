@@ -30,14 +30,16 @@ internal static class ResultWriter
     /// <param name="withoutBaseline">The packages that have no package in the baseline.</param>
     /// <param name="notFound">The packages of the baseline that are not among the packages.</param>
     /// <param name="sourceContext">What the changes of the sources gave, or <c>null</c> when they were not compared.</param>
-    public static void Write(Stream stream, ToolArguments arguments, IReadOnlyList<PackageResult> results, IReadOnlyList<Package> withoutBaseline, IReadOnlyList<Package> notFound, SourceContext? sourceContext)
+    /// <param name="repositoryLevel">The level of all packages and the bump they need, or <c>null</c> when no package was compared.</param>
+    /// <param name="projectContext">What the evaluation of the projects gave, or <c>null</c> when they were not evaluated.</param>
+    public static void Write(Stream stream, ToolArguments arguments, IReadOnlyList<PackageResult> results, IReadOnlyList<Package> withoutBaseline, IReadOnlyList<Package> notFound, SourceContext? sourceContext, RepositoryLevel? repositoryLevel, ProjectContext? projectContext)
     {
         using var writer = new Utf8JsonWriter(stream, WriterOptions);
         writer.WriteStartObject();
-        if (results.Count > 0)
+        if (repositoryLevel != null)
         {
-            writer.WriteString("level", Format(results.Max(x => x.Comparison.Level)));
-            writer.WriteString("bump", Format(results.Max(x => x.RequiredLevel)));
+            writer.WriteString("level", Format(repositoryLevel.Level));
+            writer.WriteString("bump", Format(repositoryLevel.Bump));
         }
         else
         {
@@ -46,6 +48,23 @@ internal static class ResultWriter
         }
 
         writer.WriteString("versionsBelowOne", Format(arguments.VersionsBelowOne));
+        if (projectContext != null)
+        {
+            // A prediction is made from the projects before the build, and the version that a build is given is the one of the base raised by the bump.
+            writer.WriteBoolean("prediction", projectContext.IsPrediction);
+            writer.WriteString("baseVersion", projectContext.BaseVersion?.ToNormalizedString());
+            if (projectContext.IsPrediction)
+            {
+                writer.WriteString("declaredLevel", Format(projectContext.DeclaredLevel));
+            }
+            else
+            {
+                writer.WriteNull("declaredLevel");
+            }
+
+            writer.WriteString("nextVersion", repositoryLevel?.GetNextVersion(projectContext.BaseVersion)?.ToNormalizedString());
+        }
+
         if (sourceContext != null)
         {
             writer.WriteStartObject("base");
@@ -61,8 +80,25 @@ internal static class ResultWriter
         }
 
         writer.WriteEndArray();
-        WritePackages(writer, "packagesWithoutBaseline", withoutBaseline);
-        WritePackages(writer, "baselinePackagesNotFound", notFound);
+        WritePackages(writer, "packagesWithoutBaseline", withoutBaseline, package => repositoryLevel?.IsAdded(package) == true ? VersioningRules.PackageAdded : null);
+        WritePackages(writer, "baselinePackagesNotFound", notFound, _ => null);
+        if (projectContext != null)
+        {
+            writer.WriteStartArray("removedPackages");
+            foreach (var package in projectContext.Removed)
+            {
+                writer.WriteStartObject();
+                writer.WriteString("id", package.Id);
+                writer.WriteString("version", package.Version.ToNormalizedString());
+                writer.WriteString("rule", VersioningRules.PackageRemoved.Id);
+                writer.WriteString("level", Format(VersioningRules.PackageRemoved.Level));
+                writer.WriteString("reason", package.Reason);
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+        }
+
         if (sourceContext != null)
         {
             WriteStrings(writer, "unshippedFiles", sourceContext.Comparison.UnshippedFiles);
@@ -79,12 +115,20 @@ internal static class ResultWriter
         writer.WriteStartObject();
         writer.WriteString("id", comparison.Package.Id);
         writer.WriteString("version", comparison.Package.Version.ToNormalizedString());
-        writer.WriteString("base", comparison.IsSourceBase ? "sources" : "package");
+        writer.WriteString("base", comparison.Package.IsFromProject ? "project" : comparison.IsSourceBase ? "sources" : "package");
         writer.WriteString("baseVersion", comparison.IsBaseVersionKnown ? comparison.BasePackage.Version.ToNormalizedString() : null);
         writer.WriteString("commit", comparison.Package.RepositoryCommit);
         writer.WriteString("baseCommit", comparison.BasePackage.RepositoryCommit);
         writer.WriteString("level", Format(comparison.Level));
         writer.WriteString("bump", Format(result.RequiredLevel));
+
+        // A package that was made from its project has no assemblies, so its public API was not compared, and the declarations that changed are what the build may tell more about.
+        writer.WriteBoolean("apiCompared", !comparison.Package.IsFromProject);
+        if (comparison.Package.IsFromProject)
+        {
+            WriteStrings(writer, "changedDeclarations", result.ChangedDeclarations);
+        }
+
         writer.WriteStartArray("otherContracts");
         foreach (var otherContract in Enum.GetValues<OtherContracts>().Where(x => x != OtherContracts.None && comparison.OtherContracts.HasFlag(x)))
         {
@@ -135,7 +179,7 @@ internal static class ResultWriter
         writer.WriteEndObject();
     }
 
-    private static void WritePackages(Utf8JsonWriter writer, string name, IReadOnlyList<Package> packages)
+    private static void WritePackages(Utf8JsonWriter writer, string name, IReadOnlyList<Package> packages, Func<Package, VersioningRule?> getRule)
     {
         writer.WriteStartArray(name);
         foreach (var package in packages)
@@ -143,6 +187,12 @@ internal static class ResultWriter
             writer.WriteStartObject();
             writer.WriteString("id", package.Id);
             writer.WriteString("version", package.Version.ToNormalizedString());
+            if (getRule(package) is { } rule)
+            {
+                writer.WriteString("rule", rule.Id);
+                writer.WriteString("level", Format(rule.Level));
+            }
+
             writer.WriteEndObject();
         }
 

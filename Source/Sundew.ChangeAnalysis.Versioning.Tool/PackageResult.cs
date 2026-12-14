@@ -18,6 +18,11 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 internal sealed record PackageResult(PackageComparison Comparison, ChangeLevel RequiredLevel)
 {
     /// <summary>
+    /// Gets the declarations whose changes the sources tell, for a package that was made from its project, whose public API was not compared: what the build may find to change the API.
+    /// </summary>
+    public IReadOnlyList<string> ChangedDeclarations { get; init; } = [];
+
+    /// <summary>
     /// Describes the contracts of the package besides its API, which the comparison does not see.
     /// </summary>
     /// <returns>The descriptions, none when the package has no such contract.</returns>

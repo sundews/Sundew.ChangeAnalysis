@@ -12,6 +12,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Xml;
+using System.Xml.Linq;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using NuGet.Frameworks;
 using Sundew.Base.Collections.Immutable;
@@ -88,7 +91,7 @@ public static class SourceComparer
             if (paths.Any(IsSourceFile))
             {
                 var oldRelativePath = oldPath == null ? relativePath : GetRelativePath(root, oldPath) ?? relativePath;
-                if (!CompareSourceFile(assemblies, oldPath, path, oldText, text, relativePath, oldRelativePath, changes, notes, cancellationToken))
+                if (!CompareSourceFile(assemblies, oldPath, path, oldText, text, relativePath, oldRelativePath, changes, notes, options.ComparesApi, cancellationToken))
                 {
                     unshippedFiles.Add(relativePath);
                 }
@@ -96,12 +99,38 @@ public static class SourceComparer
                 continue;
             }
 
+            // A directory whose files an assembly was compiled from changed as a whole, such as a submodule whose commit changed, and what changed in it is not known.
+            var directoryOwners = paths.Any(x => !Path.HasExtension(x) || Directory.Exists(x))
+                ? assemblies.Where(x => paths.Any(path => x.Documents.Any(document => IsInDirectory(document, path) && !PathComparer.Equals(document, path)) || (x.ProjectFilePath != null && IsInDirectory(x.ProjectFilePath, path)))).ToList()
+                : [];
+            if (directoryOwners.Count > 0)
+            {
+                foreach (var assembly in directoryOwners)
+                {
+                    changes[assembly.Package.Id].Add(new SourceChange(VersioningRules.UnanalyzedFileChanged, relativePath, "The directory with source files of the assembly changed as a whole, such as a submodule whose commit changed, so what changed in it is not analyzed.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
+                }
+
+                unanalyzedFiles.Add(relativePath);
+                continue;
+            }
+
             var projectOwners = assemblies.Where(x => x.ProjectFilePath != null && paths.Any(path => PathComparer.Equals(path, x.ProjectFilePath))).ToList();
             var (buildFileOwners, isImported) = projectOwners.Count == 0 && paths.Any(IsBuildFile) ? GetBuildFileOwners(assemblies, paths, root, changedProjectPaths) : ([], false);
             if (projectOwners.Count > 0 || buildFileOwners.Count > 0)
             {
-                // What a project or build file changes besides the frameworks, the dependencies and the files of the packages takes reading it as MSBuild does.
+                // A project or build file whose elements did not change, because only its comments or whitespace did, changes nothing that MSBuild reads.
                 var isProjectFile = projectOwners.Count > 0;
+                if (fileChange is ModifiedFile && IsSameXml(oldText, text))
+                {
+                    foreach (var assembly in isProjectFile ? projectOwners : buildFileOwners)
+                    {
+                        changes[assembly.Package.Id].Add(new SourceChange(VersioningRules.FormattingChanged, relativePath, $"Only comments or whitespace of the {(isProjectFile ? "project" : "build")} file changed.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
+                    }
+
+                    continue;
+                }
+
+                // What a project or build file changes besides the frameworks, the dependencies and the files of the packages takes reading it as MSBuild does.
                 foreach (var assembly in isProjectFile ? projectOwners : buildFileOwners)
                 {
                     var message = isProjectFile ? "The project file changed." : isImported ? "A build file that the projects can import changed." : "A build file that the project is built with changed.";
@@ -125,6 +154,22 @@ public static class SourceComparer
                 continue;
             }
 
+            // A file that a package packs, such as a README of the repository, is one with the content of a packed file. A package is compared with its files when its base is a package,
+            // and otherwise the change is one of the package. A file that was deleted is not packed anymore, which only the packages tell.
+            var packingPackages = path == null ? [] : GetPackingPackages(packages, path);
+            if (packingPackages.Count > 0)
+            {
+                if (!options.ComparesPackages)
+                {
+                    foreach (var package in packingPackages)
+                    {
+                        changes[package.Id].Add(new SourceChange(VersioningRules.PackedFilesChanged, relativePath, $"The file '{relativePath}', which the package packs, changed.", null, [], new SourceLocation(relativePath, 0), null));
+                    }
+                }
+
+                continue;
+            }
+
             var projectAssemblies = assemblies.Where(x => paths.Any(x.IsInProject)).ToList();
             if (projectAssemblies.Count == 0)
             {
@@ -139,13 +184,19 @@ public static class SourceComparer
             }
             else
             {
+                // What another file in the directory of a shipped project changes is not known: the build may read it, or copy it to the output.
+                foreach (var assembly in projectAssemblies)
+                {
+                    changes[assembly.Package.Id].Add(new SourceChange(VersioningRules.UnanalyzedFileChanged, relativePath, "A file in the directory of the project that is neither a C# source nor packed changed, so what it changes is not analyzed.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
+                }
+
                 unanalyzedFiles.Add(relativePath);
             }
         }
 
         foreach (var packageChanges in changes.Values)
         {
-            PairMovedDeclarations(packageChanges);
+            PairMovedDeclarations(packageChanges, options.ComparesApi);
         }
 
         // The paths of files that the base had, or that came from a file it had: those that were changed, deleted or renamed, on both sides of a rename.
@@ -160,7 +211,8 @@ public static class SourceComparer
         return new SourceComparison(
             packages.Select(x =>
             {
-                var packageAssemblies = assemblies.Where(assembly => assembly.Package == x).ToList();
+                // Whether a package is new is told by its own assemblies, not by those that a tool brings along, such as those of a library of the repository that it references.
+                var packageAssemblies = assemblies.Where(assembly => assembly.Package == x && !assembly.IsBroughtByTool).ToList();
                 return new PackageSourceChanges(
                     x.Id,
                     changes[x.Id].Distinct().ToValueArray(),
@@ -169,6 +221,10 @@ public static class SourceComparer
                 {
                     ProjectFilePaths = GetProjectFilePaths(x, packageAssemblies),
                     HasProjectFromBase = packageAssemblies.Any(assembly => IsProjectFromBase(assembly, addedPaths, basePaths)),
+                    ToolAssembliesWithSources = assemblies
+                        .Where(assembly => assembly.Package == x && assembly.IsTool && assembly.Documents.Any(document => GetRelativePath(root, document) is { } relativePath && !IsOutput(relativePath) && File.Exists(document)))
+                        .Select(assembly => Path.GetFileNameWithoutExtension(assembly.FileName))
+                        .ToValueArray(),
                 };
             }).ToValueArray(),
             unshippedFiles.Distinct(StringComparer.Ordinal).ToValueArray(),
@@ -289,6 +345,7 @@ public static class SourceComparer
         string oldRelativePath,
         Dictionary<string, List<SourceChange>> changes,
         Dictionary<string, List<string>> notes,
+        bool comparesApi,
         CancellationToken cancellationToken)
     {
         // Each side of the change belongs to the assemblies that compile it: a file that moved from one project to another left one assembly and joined the other,
@@ -325,7 +382,7 @@ public static class SourceComparer
                 continue;
             }
 
-            foreach (var change in CompareDeclarations(owners, groupOldText, groupText, relativePath, oldRelativePath, cancellationToken))
+            foreach (var change in CompareDeclarations(owners, groupOldText, groupText, relativePath, oldRelativePath, comparesApi, cancellationToken))
             {
                 changes[change.Package.Id].Add(change.Change);
             }
@@ -334,7 +391,7 @@ public static class SourceComparer
         return true;
     }
 
-    private static void PairMovedDeclarations(List<SourceChange> changes)
+    private static void PairMovedDeclarations(List<SourceChange> changes, bool comparesApi)
     {
         // A declaration that was removed from one file of an assembly and added to another one moved: it is written somewhere else (PA04),
         // or, when its tokens changed as well, it changed. A declaration inside a type that moved with it is no change of its own.
@@ -362,10 +419,56 @@ public static class SourceComparer
 
             var modifiedDeclaration = new ModifiedDeclaration(oldDeclaration, declaration);
             var (rule, message) = isUnchanged
-                ? (VersioningRules.SameApiWrittenDifferently, $"{Capitalize(Describe(declaration))} moved from {removed.Location.Path}, and the public API shows no difference for it.")
-                : Classify(modifiedDeclaration);
+                ? (VersioningRules.SameApiWrittenDifferently, $"{Capitalize(Describe(declaration))} moved from {removed.Location.Path}, {DescribeApi(comparesApi, "it")}")
+                : Classify(modifiedDeclaration, comparesApi);
             changes.Insert(index, added with { Rule = rule, Message = message, Frameworks = frameworks, DeclarationChange = modifiedDeclaration, IsSoleOverload = added.IsSoleOverload && removed.IsSoleOverload });
         }
+    }
+
+    private static List<Package> GetPackingPackages(IReadOnlyList<Package> packages, string path)
+    {
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return [];
+            }
+
+            // A packed file has the name of the file in the repository, which a package may pack in another folder, such as content/ or its root, and the same content.
+            var fileName = Path.GetFileName(path);
+            var hash = PackageReader.GetHashOfFile(fileName, File.ReadAllBytes(path));
+            return packages.Where(x => x.Files.Any(file => string.Equals(file.Hash, hash, StringComparison.Ordinal) && string.Equals(Path.GetFileName(file.Path), fileName, StringComparison.OrdinalIgnoreCase))).ToList();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return [];
+        }
+    }
+
+    private static bool IsSameXml(string? oldText, string? text)
+    {
+        // The texts are compared as XML without comments and whitespace between elements, and a text that is not XML is not the same.
+        if (oldText == null || text == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            return XNode.DeepEquals(ParseWithoutComments(oldText), ParseWithoutComments(text));
+        }
+        catch (XmlException)
+        {
+            return false;
+        }
+    }
+
+    private static XDocument ParseWithoutComments(string text)
+    {
+        var document = XDocument.Parse(text);
+        document.DescendantNodes().OfType<XComment>().ToList().ForEach(x => x.Remove());
+        document.Declaration = null;
+        return document;
     }
 
     private static List<ShippedAssembly> GetOwners(List<ShippedAssembly> assemblies, string path)
@@ -448,6 +551,7 @@ public static class SourceComparer
         string? text,
         string relativePath,
         string oldRelativePath,
+        bool comparesApi,
         CancellationToken cancellationToken)
     {
         // Each framework parses the file with its own preprocessor symbols, and a change counts for the frameworks whose code it changes.
@@ -486,6 +590,13 @@ public static class SourceComparer
             var keys = order.Where(x => x.Assembly == assembly).ToList();
             if (keys.Count == 0)
             {
+                // Before a build, the documentation file that a build packs is not there to compare, and a change of a documentation comment changes it.
+                if (!comparesApi && assembly.HasDocumentationFile && HaveDocumentationCommentsChanged(oldText, text, assembly.Frameworks.Select(x => x.ParseOptions), cancellationToken))
+                {
+                    yield return (assembly.Package, new SourceChange(VersioningRules.PackedFilesChanged, relativePath, "Only comments changed, and documentation comments among them, so the documentation file that the build writes, and the package packs, changes.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
+                    continue;
+                }
+
                 yield return (assembly.Package, new SourceChange(VersioningRules.FormattingChanged, relativePath, "Only whitespace, comments, or code that the preprocessor symbols of the build leave out changed.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
                 continue;
             }
@@ -493,7 +604,7 @@ public static class SourceComparer
             foreach (var key in keys)
             {
                 var (declarationChange, frameworks, isSoleOverload) = found[key];
-                var (rule, message) = Classify(declarationChange);
+                var (rule, message) = Classify(declarationChange, comparesApi);
                 var declaration = declarationChange.Declaration;
                 var location = declarationChange is RemovedDeclaration ? new SourceLocation(oldRelativePath, declaration.Line, true) : new SourceLocation(relativePath, declaration.Line);
                 yield return (assembly.Package, new SourceChange(rule, GetSubject(declaration, relativePath), message, assembly.FileName, frameworks.Order(StringComparer.Ordinal).ToValueArray(), location, declarationChange) { IsSoleOverload = isSoleOverload });
@@ -523,7 +634,7 @@ public static class SourceComparer
             : "the sources at the base are compiled with the projects as they are now, so what it changes is not analyzed.";
     }
 
-    private static (VersioningRule Rule, string Message) Classify(DeclarationChange change)
+    private static (VersioningRule Rule, string Message) Classify(DeclarationChange change, bool comparesApi)
     {
         var declaration = change.Declaration;
         if (declaration.Kind == DeclarationKind.UsingDirectives)
@@ -534,11 +645,32 @@ public static class SourceComparer
         var description = Describe(declaration);
         return change switch
         {
-            ModifiedDeclaration when declaration.Kind == DeclarationKind.AssemblyAttributes => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} changed, and the public API shows no difference for them."),
-            ModifiedDeclaration => (VersioningRules.BodyChanged, $"{Capitalize(description)} changed, and the public API shows no difference for it."),
-            AddedDeclaration => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} was added, and the public API shows no difference for it."),
-            RemovedDeclaration => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} was removed, and the public API shows no difference for it."),
+            ModifiedDeclaration when declaration.Kind == DeclarationKind.AssemblyAttributes => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} changed, {DescribeApi(comparesApi, "them")}"),
+            ModifiedDeclaration => (VersioningRules.BodyChanged, $"{Capitalize(description)} changed, {DescribeApi(comparesApi, "it")}"),
+            AddedDeclaration => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} was added, {DescribeApi(comparesApi, "it")}"),
+            RemovedDeclaration => (VersioningRules.NonPublicChanged, $"{Capitalize(description)} was removed, {DescribeApi(comparesApi, "it")}"),
         };
+    }
+
+    private static string DescribeApi(bool comparesApi, string subject)
+    {
+        // Without the API, a changed declaration is taken to leave it as it is, which only the packages of a build can tell.
+        return comparesApi ? $"and the public API shows no difference for {subject}." : "and the public API is not compared before the build: sva --packages compares it after the build.";
+    }
+
+    private static bool HaveDocumentationCommentsChanged(string? oldText, string? text, IEnumerable<CSharpParseOptions> parseOptions, CancellationToken cancellationToken)
+    {
+        // The documentation comments that a framework compiles, with their lines trimmed, since the documentation file has their text without the indentation.
+        return parseOptions.GroupBy(GetKey).Select(x => x.First()).Any(x => !GetDocumentationComments(oldText, x, cancellationToken).SequenceEqual(GetDocumentationComments(text, x, cancellationToken), StringComparer.Ordinal));
+    }
+
+    private static IEnumerable<string> GetDocumentationComments(string? text, CSharpParseOptions parseOptions, CancellationToken cancellationToken)
+    {
+        var root = CSharpSyntaxTree.ParseText(text ?? string.Empty, parseOptions.WithDocumentationMode(DocumentationMode.Parse), cancellationToken: cancellationToken).GetRoot(cancellationToken);
+        return root.DescendantTrivia()
+            .Where(x => x.IsKind(SyntaxKind.SingleLineDocumentationCommentTrivia) || x.IsKind(SyntaxKind.MultiLineDocumentationCommentTrivia))
+            .Select(x => string.Join("\n", x.ToFullString().Split('\n').Select(line => line.Trim())))
+            .ToList();
     }
 
     private static string Describe(SourceDeclaration declaration)
@@ -608,7 +740,7 @@ public static class SourceComparer
     {
         try
         {
-            return File.Exists(path) && path.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase) ? File.ReadAllText(path) : null;
+            return File.Exists(path) && (path.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase) || IsBuildFile(path) || IsProjectFile(path)) ? File.ReadAllText(path) : null;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -686,9 +818,15 @@ public static class SourceComparer
             var frameworks = debugInformation.Count > 0
                 ? debugInformation.Select(x => (x.Framework, x.DebugInformation.GetParseOptions())).ToList()
                 : package.Frameworks.Where(x => x.Assemblies.Any(assembly => string.Equals(assembly.Name, name, StringComparison.OrdinalIgnoreCase))).Select(x => (x.Framework, DefaultParseOptions)).ToList();
-            var projectFilePath = BuildOutputReader.FindProjectFile(root, name) ?? FindProjectFile(documents, root);
+            var projectFilePath = debugInformation.Select(x => x.ProjectFilePath).FirstOrDefault(x => x != null) ?? BuildOutputReader.FindProjectFile(root, name) ?? FindProjectFile(documents, root);
             var fileName = debugInformation.FirstOrDefault()?.FileName ?? package.Frameworks.SelectMany(x => x.Assemblies).First(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).FileName;
-            yield return new ShippedAssembly(package, fileName, documents, frameworks, projectFilePath, debugInformation.Count > 0);
+            var isBroughtByTool = debugInformation.Count > 0 && debugInformation.All(x => x.IsTool && !x.IsToolEntryPoint);
+            yield return new ShippedAssembly(package, fileName, documents, frameworks, projectFilePath, debugInformation.Count > 0)
+            {
+                IsBroughtByTool = isBroughtByTool,
+                IsTool = debugInformation.Any(x => x.IsTool),
+                HasDocumentationFile = debugInformation.Any(x => x.HasDocumentationFile),
+            };
         }
     }
 
@@ -735,6 +873,12 @@ public static class SourceComparer
         public string? ProjectDirectory { get; } = projectFilePath == null ? null : Path.GetDirectoryName(projectFilePath);
 
         public bool HasDebugInformation { get; } = hasDebugInformation;
+
+        public bool IsBroughtByTool { get; init; }
+
+        public bool IsTool { get; init; }
+
+        public bool HasDocumentationFile { get; init; }
 
         public bool IsInProject(string path)
         {

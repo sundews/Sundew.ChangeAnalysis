@@ -36,6 +36,11 @@ public static class PackageReader
     private const string ManifestExtension = ".nuspec";
     private const string ReferenceFolder = "ref/";
     private const string LibraryFolder = "lib/";
+    private const string ToolsFolder = "tools/";
+    private const string DocumentationExtension = ".xml";
+    private const string DependenciesExtension = ".deps.json";
+    private const string VersionPlaceholder = "{version}";
+    private const string ToolSettingsFile = "DotnetToolSettings.xml";
     private const string AnalyzersFolder = "analyzers/";
     private const string EmptyFolderFile = "_._";
     private const string ToolPackageType = "DotnetTool";
@@ -45,6 +50,8 @@ public static class PackageReader
     private static readonly string[] CompileAll = ["Compile", "All"];
 
     // The parts of a manifest that are compared on their own, or that differ in every build like the commit of the repository.
+    private static readonly string[] LineEndingSensitiveExtensions = [".sh", ".bash", ".zsh", ".fish", ".bat", ".cmd"];
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly HashSet<string> SeparateMetadata = new(StringComparer.Ordinal) { "id", "version", "dependencies", "frameworkReferences" };
 
     /// <summary>
@@ -119,6 +126,31 @@ public static class PackageReader
         }
     }
 
+    /// <summary>
+    /// Gets the hash of the content of a packed file, as it is compared with the file of another version of the package.
+    /// The line endings of a text file are those of the checkout that it was packed from, and the members of a documentation file are in the order the compiler wrote them, so neither counts.
+    /// A file that a tool runs with, such as its .deps.json, names the version of the package and of the projects it references, which change with every version and not with the code.
+    /// </summary>
+    /// <param name="entryPath">The path of the file in the package.</param>
+    /// <param name="content">The content.</param>
+    /// <param name="version">The version of the package as its manifest writes it.</param>
+    /// <returns>The hash.</returns>
+    internal static string GetHash(string entryPath, byte[] content, string version)
+    {
+        return Convert.ToHexString(SHA256.HashData(Normalize(entryPath, content, version)));
+    }
+
+    /// <summary>
+    /// Gets the hash of a file of the repository in the form that <see cref="GetHash"/> gives a packed file, so that a changed file can be told to be one that a package packs.
+    /// </summary>
+    /// <param name="fileName">The name of the file.</param>
+    /// <param name="content">The content.</param>
+    /// <returns>The hash.</returns>
+    internal static string GetHashOfFile(string fileName, byte[] content)
+    {
+        return GetHash(fileName, content, string.Empty);
+    }
+
     private static List<(string Path, byte[] Content)> ReadArchive(string path)
     {
         using var archive = ZipFile.OpenRead(path);
@@ -184,6 +216,8 @@ public static class PackageReader
         }
 
         var compileFolder = entries.Any(x => GetFramework(x.Path, ReferenceFolder) != null) ? ReferenceFolder : LibraryFolder;
+        var debugInformation = ReadDebugInformation(entries, symbolEntries);
+
         var frameworks = new Dictionary<NuGetFramework, List<PackageAssembly>>();
         var files = new List<PackedFile>();
         foreach (var (entryPath, content) in entries)
@@ -209,7 +243,8 @@ public static class PackageReader
                 continue;
             }
 
-            files.Add(new PackedFile(entryPath, Convert.ToHexString(SHA256.HashData(content))));
+            // The assemblies that a tool runs with are files of the package: whether a comparison leaves out those that the build compiled, because their sources are compared, is up to it.
+            files.Add(new PackedFile(entryPath, GetHash(entryPath, content, versionText!)));
         }
 
         var otherContracts = OtherContracts.None;
@@ -237,17 +272,169 @@ public static class PackageReader
             ReadMetadata(metadata),
             files.OrderBy(x => x.Path, StringComparer.Ordinal).ToValueArray(),
             otherContracts,
-            path) { DebugInformation = ReadDebugInformation(entries, symbolEntries) });
+            path) { DebugInformation = debugInformation });
+    }
+
+    private static byte[] Normalize(string entryPath, byte[] content, string version)
+    {
+        // A file with a zero byte, or one that is not UTF-8, is not text, and is compared as it is.
+        string text;
+        try
+        {
+            text = Array.IndexOf(content, (byte)0) >= 0 ? string.Empty : StrictUtf8.GetString(content);
+        }
+        catch (ArgumentException)
+        {
+            return content;
+        }
+
+        if (text.Length == 0)
+        {
+            return content;
+        }
+
+        // The line endings of a text file are those that git checked it out with, except for scripts, whose interpreters read them, and files without an extension, which may be scripts.
+        var extension = Path.GetExtension(entryPath);
+        if (extension.Length > 0 && !LineEndingSensitiveExtensions.Contains(extension, StringComparer.OrdinalIgnoreCase))
+        {
+            text = text.Replace("\r\n", "\n", StringComparison.Ordinal);
+        }
+
+        if (entryPath.EndsWith(DocumentationExtension, StringComparison.OrdinalIgnoreCase) && SortDocumentation(text) is { } sorted)
+        {
+            text = sorted;
+        }
+        else if (version.Length > 0 && entryPath.StartsWith(ToolsFolder, StringComparison.OrdinalIgnoreCase) && entryPath.EndsWith(DependenciesExtension, StringComparison.OrdinalIgnoreCase) && ReplaceProjectVersions(text, version) is { } replaced)
+        {
+            text = replaced;
+        }
+
+        return System.Text.Encoding.UTF8.GetBytes(text);
+    }
+
+    private static string? ReplaceProjectVersions(string text, string version)
+    {
+        // The dependencies of a tool name its projects with the version of the package, and their assemblies with the version that it gives them by default, which differ from release to release.
+        // Only those of the projects with the version of the package are replaced, so a package that the tool depends on keeps its version, even one that is the same.
+        if (!NuGetVersion.TryParse(version, out var packageVersion))
+        {
+            return null;
+        }
+
+        try
+        {
+            if (System.Text.Json.Nodes.JsonNode.Parse(text) is not System.Text.Json.Nodes.JsonObject root || root["libraries"] is not System.Text.Json.Nodes.JsonObject libraries)
+            {
+                return null;
+            }
+
+            var projectSuffix = "/" + version;
+            var projects = libraries
+                .Where(x => x.Key.EndsWith(projectSuffix, StringComparison.Ordinal) && x.Value is System.Text.Json.Nodes.JsonObject library && (string?)library["type"] == "project")
+                .Select(x => x.Key[..^projectSuffix.Length])
+                .ToHashSet(StringComparer.Ordinal);
+            if (projects.Count == 0)
+            {
+                return null;
+            }
+
+            var assemblyVersions = new[] { packageVersion.Version.ToString(3), packageVersion.Version.ToString(4) };
+            RenameProjects(libraries, projects, projectSuffix);
+            if (root["targets"] is System.Text.Json.Nodes.JsonObject targets)
+            {
+                foreach (var target in targets.Select(x => x.Value).OfType<System.Text.Json.Nodes.JsonObject>())
+                {
+                    foreach (var (key, value) in target.ToList())
+                    {
+                        if (value is not System.Text.Json.Nodes.JsonObject entry)
+                        {
+                            continue;
+                        }
+
+                        if (entry["dependencies"] is System.Text.Json.Nodes.JsonObject dependencies)
+                        {
+                            foreach (var name in dependencies.Select(x => x.Key).Where(x => projects.Contains(x) && (string?)dependencies[x] == version).ToList())
+                            {
+                                dependencies[name] = VersionPlaceholder;
+                            }
+                        }
+
+                        if (key.EndsWith(projectSuffix, StringComparison.Ordinal) && projects.Contains(key[..^projectSuffix.Length]) && entry["runtime"] is System.Text.Json.Nodes.JsonObject runtime)
+                        {
+                            foreach (var assembly in runtime.Select(x => x.Value).OfType<System.Text.Json.Nodes.JsonObject>())
+                            {
+                                foreach (var property in new[] { "assemblyVersion", "fileVersion" }.Where(x => assemblyVersions.Contains((string?)assembly[x])))
+                                {
+                                    assembly[property] = VersionPlaceholder;
+                                }
+                            }
+                        }
+                    }
+
+                    RenameProjects(target, projects, projectSuffix);
+                }
+            }
+
+            return root.ToJsonString();
+        }
+        catch (Exception exception) when (exception is System.Text.Json.JsonException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static void RenameProjects(System.Text.Json.Nodes.JsonObject entries, HashSet<string> projects, string projectSuffix)
+    {
+        foreach (var key in entries.Select(x => x.Key).Where(x => x.EndsWith(projectSuffix, StringComparison.Ordinal) && projects.Contains(x[..^projectSuffix.Length])).ToList())
+        {
+            var value = entries[key];
+            entries.Remove(key);
+            entries[key[..^projectSuffix.Length] + "/" + VersionPlaceholder] = value;
+        }
+    }
+
+    private static string? SortDocumentation(string text)
+    {
+        // A documentation file is a doc element with the assembly and the members, which the compiler may write in another order for the same code.
+        try
+        {
+            var document = XDocument.Parse(text);
+            if (document.Root is not { Name.LocalName: "doc" } root || root.Elements().FirstOrDefault(x => x.Name.LocalName == "members") is not { } members)
+            {
+                return null;
+            }
+
+            var sortedMembers = members.Elements().OrderBy(x => x.Attribute("name")?.Value, StringComparer.Ordinal).ThenBy(x => x.ToString(SaveOptions.DisableFormatting), StringComparer.Ordinal).ToList();
+            members.ReplaceNodes(sortedMembers);
+            return document.ToString(SaveOptions.DisableFormatting);
+        }
+        catch (XmlException)
+        {
+            return null;
+        }
     }
 
     private static ValueArray<PackageDebugInformation> ReadDebugInformation(List<(string Path, byte[] Content)> entries, List<(string Path, byte[] Content)> symbolEntries)
     {
-        // The assemblies that a package runs with are those of lib, which the reference assemblies of ref, if there are any, were compiled with.
+        // The assemblies that a package runs with are those of lib, which the reference assemblies of ref, if there are any, were compiled with, and those of a tool in tools.
         var symbols = entries.Concat(symbolEntries).Where(x => x.Path.EndsWith(SymbolsExtension, StringComparison.OrdinalIgnoreCase)).GroupBy(x => x.Path, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.First().Content, StringComparer.OrdinalIgnoreCase);
         var debugInformation = new List<PackageDebugInformation>();
+        var toolEntryPoints = GetToolEntryPoints(entries);
         foreach (var (entryPath, content) in entries.OrderBy(x => x.Path, StringComparer.Ordinal))
         {
-            if (GetFramework(entryPath, LibraryFolder) is not { } framework || !entryPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || !IsAssembly(content))
+            var isTool = false;
+            if (GetFramework(entryPath, LibraryFolder) is not { } framework)
+            {
+                if (GetToolFramework(entryPath) is not { } toolFramework)
+                {
+                    continue;
+                }
+
+                framework = toolFramework;
+                isTool = true;
+            }
+
+            if (!(entryPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || (isTool && entryPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))) || !IsAssembly(content))
             {
                 continue;
             }
@@ -257,11 +444,57 @@ public static class PackageReader
             if (!information.Documents.IsEmpty)
             {
                 var inputs = hasSymbols ? CompilationInputs.Read(new MemoryStream(symbolsContent!)) : CompilationInputs.ReadEmbedded(ImmutableArray.Create(content));
-                debugInformation.Add(new PackageDebugInformation(entryPath, framework, information) { CompilationInputs = inputs });
+                debugInformation.Add(new PackageDebugInformation(entryPath, framework, information) { CompilationInputs = inputs, IsTool = isTool, IsToolEntryPoint = isTool && (toolEntryPoints == null || IsEntryPoint(entryPath, toolEntryPoints)) });
             }
         }
 
-        return debugInformation.ToValueArray();
+        // A command can run an executable whose assembly has another name, so when what the commands of a folder of the tool run is not in the folder, each of its assemblies is taken to be one.
+        // One that is there, but without debug information, is not one of these assemblies, which the tool then brings along.
+        return debugInformation
+            .GroupBy(x => x.IsTool ? x.AssemblyPath[..(x.AssemblyPath.LastIndexOf('/') + 1)] : string.Empty)
+            .SelectMany(x => x.Key.Length > 0 && toolEntryPoints != null && !entries.Any(entry => entry.Path.StartsWith(x.Key, StringComparison.OrdinalIgnoreCase) && entry.Path.IndexOf('/', x.Key.Length) < 0 && IsEntryPoint(entry.Path, toolEntryPoints))
+                ? x.Select(information => information with { IsToolEntryPoint = true })
+                : x)
+            .OrderBy(x => x.AssemblyPath, StringComparer.Ordinal)
+            .ToValueArray();
+    }
+
+    private static bool IsEntryPoint(string entryPath, HashSet<string> toolEntryPoints)
+    {
+        return toolEntryPoints.Contains(entryPath) || toolEntryPoints.Contains(entryPath[..^Path.GetExtension(entryPath).Length]);
+    }
+
+    private static HashSet<string>? GetToolEntryPoints(List<(string Path, byte[] Content)> entries)
+    {
+        // The settings of a tool name the assembly that each of its commands runs, in the folder of the settings. Without settings, every assembly of the tool is taken to be one.
+        var settings = entries.Where(x => GetToolFramework(x.Path) != null && string.Equals(Path.GetFileName(x.Path), ToolSettingsFile, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (settings.Count == 0)
+        {
+            return null;
+        }
+
+        var entryPoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (settingsPath, content) in settings)
+        {
+            try
+            {
+                using var stream = new MemoryStream(content);
+                var folder = settingsPath[..(settingsPath.LastIndexOf('/') + 1)];
+                foreach (var entryPoint in XDocument.Load(stream).Descendants().Where(x => x.Name.LocalName == "Command").Select(x => x.Attribute("EntryPoint")?.Value).OfType<string>())
+                {
+                    // An executable, such as the apphost of the tool, is matched with the assembly of its name.
+                    var path = folder + entryPoint.Replace('\\', '/');
+                    entryPoints.Add(path);
+                    entryPoints.Add(path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) ? path[..^4] : path);
+                }
+            }
+            catch (XmlException)
+            {
+                return null;
+            }
+        }
+
+        return entryPoints;
     }
 
     private static NuGetFramework? GetFramework(string entryPath, string folder)
@@ -274,6 +507,24 @@ public static class PackageReader
 
         var parts = entryPath[folder.Length..].Split('/');
         if (parts.Length != 2)
+        {
+            return null;
+        }
+
+        var framework = NuGetFramework.ParseFolder(parts[0]);
+        return framework.IsUnsupported ? null : framework;
+    }
+
+    private static NuGetFramework? GetToolFramework(string entryPath)
+    {
+        // A tool runs with the assemblies in the folder of its runtime below its framework, such as tools/net10.0/any.
+        if (!entryPath.StartsWith(ToolsFolder, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var parts = entryPath[ToolsFolder.Length..].Split('/');
+        if (parts.Length != 3)
         {
             return null;
         }

@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using AwesomeAssertions;
+using Sundew.Base.Collections.Immutable;
 using Sundew.ChangeAnalysis.Changes;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 using Sundew.ChangeAnalysis.Versioning.Sources;
@@ -181,6 +182,97 @@ public class SourceComparerFixture
     }
 
     [Test]
+    public void Compare_When_TheApiIsNotCompared_Then_AChangedBodyShouldSaySoAndThatTheBuildComparesIt()
+    {
+        using var repository = new SampleRepository();
+        var (change, package) = repository.Change(OrderPath, Order, Order.Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
+
+        var result = SourceComparer.Compare(new ChangeSet(change), [package], repository.Options with { ComparesApi = false });
+
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Message.Should().Be("The method 'Shop.Order.Send' changed, and the public API is not compared before the build: sva --packages compares it after the build.");
+    }
+
+    [Test]
+    [Arguments(false, true, "PA07")]
+    [Arguments(false, false, "NO01")]
+    [Arguments(true, true, "NO01")]
+    public void Compare_When_OnlyADocumentationCommentChanged_Then_ItShouldBeAPatchOnlyWhenTheApiIsNotComparedAndTheDocumentationFileIsWritten(bool comparesApi, bool hasDocumentationFile, string expectedRule)
+    {
+        using var repository = new SampleRepository();
+        var documented = Order.Replace("    public void Send() { }", "    /// <summary>Sends the order.</summary>\n    public void Send() { }");
+        var (change, package) = repository.Change(OrderPath, documented, documented.Replace("Sends the order.", "Sends the order to the shop."));
+        package = package with { DebugInformation = package.DebugInformation.Select(x => x with { HasDocumentationFile = hasDocumentationFile }).ToValueArray() };
+
+        var result = SourceComparer.Compare(new ChangeSet(change), [package], repository.Options with { ComparesApi = comparesApi });
+
+        // Without the packages of the build, the documentation file that the build writes from the comments is not compared, so its change is told by the sources.
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Rule.Id.Should().Be(expectedRule);
+    }
+
+    [Test]
+    [Arguments(true, "")]
+    [Arguments(false, "PA07 | README.md | The file 'README.md', which the package packs, changed. |  |  | README.md")]
+    public void Compare_When_AFileThatThePackagePacksChanged_Then_ItShouldBeAPatchUnlessThePackagesAreCompared(bool comparesPackages, string expected)
+    {
+        using var repository = new SampleRepository();
+        repository.Write(OrderPath, Order);
+        var readmePath = repository.Write("README.md", "# Shop\n\nOrders.\n");
+
+        // The package packs the file with other line endings, as git can check it out.
+        var package = repository.Read(new SamplePackage("Shop", "1.0.1").WithSources("net10.0", [repository.GetPath(OrderPath)]).WithFile("README.md", "# Shop\r\n\r\nOrders.\r\n"));
+
+        var result = SourceComparer.Compare(new ChangeSet(new ModifiedFile(readmePath, null)), [package], repository.Options with { ComparesPackages = comparesPackages });
+
+        // A package that is compared with its release tells the change of the file by its files.
+        result.GetPackage("Shop")!.Changes.Select(Describe).Should().Equal(comparesPackages ? [] : [expected]);
+        result.UnshippedFiles.Should().BeEmpty();
+        result.UnanalyzedFiles.Should().BeEmpty();
+    }
+
+    [Test]
+    public void Compare_When_AFileHasTheContentOfAPackedFileOfAnotherName_Then_ItShouldNotBeTakenToBePacked()
+    {
+        using var repository = new SampleRepository();
+        repository.Write(OrderPath, Order);
+        var dataPath = repository.Write("Shop/Data/default.json", "{ }");
+        var package = repository.Read(new SamplePackage("Shop", "1.0.1").WithSources("net10.0", [repository.GetPath(OrderPath)]).WithFile("content/sample.json", "{ }"));
+
+        var result = SourceComparer.Compare(new ChangeSet(new ModifiedFile(dataPath, null)), [package], repository.Options);
+
+        result.GetPackage("Shop")!.Changes.Select(x => $"{x.Rule.Id} {x.Subject}").Should().Equal("PA11 Shop/Data/default.json");
+    }
+
+    [Test]
+    public void Compare_When_ADirectoryWithSourcesChangedAsAWhole_Then_ItShouldBeAPatchThatIsNotAnalyzed()
+    {
+        using var repository = new SampleRepository();
+        var package = repository.Build("1.0.0", (OrderPath, Order), ("Shop/External/Money.cs", "namespace Shop; public class Money { }"));
+
+        // A submodule whose commit changed is a change of its directory.
+        var result = SourceComparer.Compare(new ChangeSet(new ModifiedFile(repository.GetPath("Shop/External"), null)), [package], repository.Options);
+
+        result.GetPackage("Shop")!.Changes.Select(x => $"{x.Rule.Id} {x.Subject} {x.Assembly}").Should().Equal("PA11 Shop/External Shop.dll");
+        result.UnanalyzedFiles.Should().Equal("Shop/External");
+        result.UnshippedFiles.Should().BeEmpty();
+    }
+
+    [Test]
+    [Arguments("Shop/Shop.csproj", "project")]
+    [Arguments("Directory.Build.props", "build")]
+    public void Compare_When_OnlyCommentsOfAProjectOrBuildFileChanged_Then_ItShouldBeNoChange(string path, string kind)
+    {
+        using var repository = new SampleRepository();
+        var package = repository.Build("1.0.0", (OrderPath, Order));
+        var fullPath = repository.Write(path, "<?xml version=\"1.0\"?>\n<!-- What the project is. -->\n<Project>\n  <PropertyGroup>\n    <!-- Why. -->\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n");
+
+        var result = SourceComparer.Compare(new ChangeSet(new ModifiedFile(fullPath, "<Project><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>")), [package], repository.Options);
+
+        var changes = result.GetPackage("Shop")!;
+        changes.Changes.Select(Describe).Should().Equal($"NO01 | {path} | Only comments or whitespace of the {kind} file changed. | Shop.dll | net10.0 | {path}");
+        changes.Notes.Concat(result.Notes).Should().BeEmpty();
+    }
+
+    [Test]
     [Arguments("Shop/Shop.csproj", "The project file changed.", "The project file Shop/Shop.csproj of Shop 1.0.0 changed")]
     [Arguments("Directory.Build.props", "A build file that the project is built with changed.", "The build file Directory.Build.props changed, which Shop 1.0.0 is built with")]
     public void Compare_When_AProjectOrBuildFileChanged_Then_ChangeShouldBePatchAndNotAnalyzed(string path, string expectedMessage, string expectedNote)
@@ -230,7 +322,7 @@ public class SourceComparerFixture
     }
 
     [Test]
-    public void Compare_When_FilesOfTheProjectAreNotCSharp_Then_ResourcesShouldBePatchAndOtherFilesNotAnalyzed()
+    public void Compare_When_FilesOfTheProjectAreNotCSharp_Then_ResourcesShouldBePatchAndOtherFilesPatchesThatAreNotAnalyzed()
     {
         using var repository = new SampleRepository();
         var package = repository.Build("1.0.0", (OrderPath, Order));
@@ -239,7 +331,8 @@ public class SourceComparerFixture
 
         var result = SourceComparer.Compare(new ChangeSet(new ModifiedFile(resourcesPath, "<root/>"), new AddedFile(dataPath)), [package], repository.Options);
 
-        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Rule.Should().Be(VersioningRules.ResourcesOrUsingsChanged);
+        // What another file of the project changes is not known: the build may read it or copy it to the output.
+        result.GetPackage("Shop")!.Changes.Select(x => (x.Rule, x.Subject)).Should().Equal((VersioningRules.UnanalyzedFileChanged, "Shop/Data/prices.json"), (VersioningRules.ResourcesOrUsingsChanged, "Shop/Texts.resx"));
         result.UnanalyzedFiles.Should().Equal("Shop/Data/prices.json");
     }
 
@@ -455,7 +548,7 @@ public class SourceComparerFixture
 
         var result = SourceComparer.Compare(changeSet, [package], repository.Options);
 
-        result.GetPackage("Shop")!.Changes.Should().BeEmpty();
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Should().Match<SourceChange>(x => x.Rule == VersioningRules.UnanalyzedFileChanged && x.Subject == "Shop/build/Shop.targets");
         result.UnanalyzedFiles.Should().Equal("Shop/build/Shop.targets");
         result.UnshippedFiles.Should().Equal("samples/App/App.csproj", "samples/Directory.Build.props", "tests/FSharp/Directory.Build.props", "tests/Shop.Tests/TestData/Sample.props");
         result.Notes.Should().BeEmpty();

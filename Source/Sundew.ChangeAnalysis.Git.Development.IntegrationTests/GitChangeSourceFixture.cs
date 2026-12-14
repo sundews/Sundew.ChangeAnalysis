@@ -7,6 +7,8 @@
 
 namespace Sundew.ChangeAnalysis.Git.Development.IntegrationTests;
 
+using System;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using AwesomeAssertions;
@@ -21,6 +23,67 @@ public class GitChangeSourceFixture
     private const string Second = "public class Calculator { public int Add() { return 2; } }";
     private const string Third = "public class Calculator { public int Add() { return 3; } }";
     private const string CalculatorPath = "Source/Shop/Calculator.cs";
+
+    [Test]
+    public async Task WriteTreeAsync_When_BaseIsAnEarlierCommit_Then_ItsFilesShouldBeWrittenAsTheyWere()
+    {
+        using var repository = new TemporaryRepository();
+        repository.Write(CalculatorPath, First);
+        repository.Write("Source/Shop/Shop.csproj", "<Project />");
+        var commit = repository.Commit("First");
+        repository.Write(CalculatorPath, Second);
+        repository.Delete("Source/Shop/Shop.csproj");
+        repository.Write("Source/Shop/New.cs", Third);
+        repository.Commit("Second");
+        using var directory = new TemporaryRepository(isRepository: false);
+        var testee = new GitChangeSource(Path.Combine(repository.Path, "Source"), new GitCommit("HEAD"));
+
+        var result = await testee.WriteTreeAsync(new ChangeBase(commit, "First"), Path.Combine(directory.Path, "tree"));
+
+        // The whole tree of the commit is written, also when the change source is for a folder of the repository.
+        result.IsSuccess.Should().BeTrue();
+        result.Value.Should().Be(2);
+        File.ReadAllText(Path.Combine(directory.Path, "tree", "Source", "Shop", "Calculator.cs")).Should().Be(First);
+        File.Exists(Path.Combine(directory.Path, "tree", "Source", "Shop", "Shop.csproj")).Should().BeTrue();
+        File.Exists(Path.Combine(directory.Path, "tree", "Source", "Shop", "New.cs")).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task WriteTreeAsync_When_BaseIsUnknown_Then_ResultShouldBeAnError()
+    {
+        using var repository = new TemporaryRepository();
+        repository.Write(CalculatorPath, First);
+        repository.Commit("First");
+        using var directory = new TemporaryRepository(isRepository: false);
+        var testee = new GitChangeSource(repository.Path, new GitCommit("HEAD"));
+
+        var result = await testee.WriteTreeAsync(new ChangeBase("0123456789abcdef0123456789abcdef01234567", "Unknown"), Path.Combine(directory.Path, "tree"));
+
+        // What git tells is the error, not that the archive it did not write ended too early.
+        result.IsSuccess.Should().BeFalse();
+        result.Error.Should().BeOfType<GitError.CommandFailed>();
+        result.Error.Message.Should().Contain("archive").And.Contain("0123456789abcdef0123456789abcdef01234567").And.NotContain("end of the stream");
+    }
+
+    [Test]
+    public async Task WriteTreeAsync_When_AFileCannotBeWrittenWhileGitIsStillWriting_Then_ResultShouldBeAnErrorWithoutWaitingForGit()
+    {
+        using var repository = new TemporaryRepository();
+        repository.Write(CalculatorPath, First);
+
+        // A file after the one that fails, larger than a pipe holds, keeps git writing.
+        repository.Write("Source/Shop/Large.txt", new string('x', 4 * 1024 * 1024));
+        var commit = repository.Commit("First");
+        using var directory = new TemporaryRepository(isRepository: false);
+        var tree = Path.Combine(directory.Path, "tree");
+        Directory.CreateDirectory(Path.Combine(tree, CalculatorPath));
+        var testee = new GitChangeSource(repository.Path, new GitCommit("HEAD"));
+
+        var result = await testee.WriteTreeAsync(new ChangeBase(commit, "First"), tree).AsTask().WaitAsync(TimeSpan.FromMinutes(1));
+
+        result.IsSuccess.Should().BeFalse();
+        result.Error.Should().BeOfType<GitError.TreeNotWritten>();
+    }
 
     [Test]
     public async Task GetChangesAsync_When_CommitModifiedFile_Then_ChangeShouldHaveTheTextBeforeAndAfter()
@@ -264,19 +327,22 @@ public class GitChangeSourceFixture
     }
 
     [Test]
-    public async Task GetChangesAsync_When_FileIsNotASourceFile_Then_ChangeShouldHaveNoTexts()
+    public async Task GetChangesAsync_When_FileIsNeitherASourceNorAnMSBuildFile_Then_ChangeShouldHaveNoTexts()
     {
         using var repository = new TemporaryRepository();
-        var path = repository.Write("Source/Shop/Shop.csproj", "<Project />");
+        var projectPath = repository.Write("Source/Shop/Shop.csproj", "<Project />");
+        var dataPath = repository.Write("Source/Shop/prices.json", "[]");
         repository.Commit("First");
         repository.Write("Source/Shop/Shop.csproj", "<Project></Project>");
+        repository.Write("Source/Shop/prices.json", "[1]");
         repository.Commit("Second");
         var testee = new GitChangeSource(repository.Path, new GitCommit("HEAD"));
 
         var result = await testee.GetChangesAsync();
 
+        // The texts of MSBuild files tell a change that MSBuild reads from one of comments.
         result.IsSuccess.Should().BeTrue();
-        result.Value!.FileChanges.Should().Equal(new ModifiedFile(path, null));
+        result.Value!.FileChanges.OrderBy(x => x.Path, StringComparer.Ordinal).Should().Equal(new ModifiedFile(projectPath, "<Project />", "<Project></Project>"), new ModifiedFile(dataPath, null));
     }
 
     [Test]

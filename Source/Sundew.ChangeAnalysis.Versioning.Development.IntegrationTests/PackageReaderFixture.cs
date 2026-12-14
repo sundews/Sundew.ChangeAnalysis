@@ -112,6 +112,47 @@ public class PackageReaderFixture
     }
 
     [Test]
+    public void ReadPackage_When_PackageIsAToolWithDebugInformation_Then_ItsSourcesAndTheAssemblyOfItsCommandShouldBeKnown()
+    {
+        using var directory = new TemporaryDirectory();
+        var sourcePath = Path.Combine(directory.Path, "Program.cs");
+        File.WriteAllText(sourcePath, "namespace Shop.Tool; internal static class Program { public static void Main() { } }");
+        var sample = new SamplePackage("Shop.Tool", "1.0.0")
+            .WithMetadata("<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>")
+            .WithSources("net10.0", [sourcePath], SampleSymbols.Packed, isTool: true)
+            .WithSources("net10.0", [sourcePath], SampleSymbols.Packed, assemblyName: "Shop.Library", isTool: true)
+            .WithFile("tools/net10.0/any/Shop.Tool.xml", "<doc />")
+            .WithFile("tools/net10.0/any/DotnetToolSettings.xml", "<DotNetCliTool Version=\"1\"><Commands><Command Name=\"shop\" EntryPoint=\"Shop.Tool.dll\" Runner=\"dotnet\" /></Commands></DotNetCliTool>");
+
+        var result = TestPackages.Read(sample, directory);
+
+        // The assemblies of a tool are no API, so their sources tell what changed, and the settings of the tool tell the one that its command runs from one that it brings along.
+        result.DebugInformation.Select(x => $"{x.AssemblyPath} {x.IsTool} {x.IsToolEntryPoint}").Should().Equal("tools/net10.0/any/Shop.Library.dll True False", "tools/net10.0/any/Shop.Tool.dll True True");
+        result.DebugInformation[1].DebugInformation.Documents.Should().Contain(x => x.EndsWith("Program.cs", StringComparison.Ordinal));
+        result.Files.Select(x => x.Path).Should().Contain(["tools/net10.0/any/DotnetToolSettings.xml", "tools/net10.0/any/Shop.Tool.dll", "tools/net10.0/any/Shop.Tool.pdb", "tools/net10.0/any/Shop.Tool.xml"]);
+    }
+
+    [Test]
+    [Arguments("Shop.Tool.dll", SampleSymbols.None, "tools/net10.0/any/Shop.Library.dll False")]
+    [Arguments("shop.exe", SampleSymbols.Packed, "tools/net10.0/any/Shop.Library.dll True", "tools/net10.0/any/Shop.Tool.dll True")]
+    public void ReadPackage_When_TheCommandOfAToolRunsAnAssemblyWithoutDebugInformationOrOneThatIsNotThere_Then_OnlyAMissingOneShouldMakeEveryAssemblyOne(string entryPoint, SampleSymbols toolSymbols, params string[] expected)
+    {
+        // An assembly without debug information is still the one that the command runs, while an executable that is not in the package may be one of any of them.
+        using var directory = new TemporaryDirectory();
+        var sourcePath = Path.Combine(directory.Path, "Program.cs");
+        File.WriteAllText(sourcePath, "namespace Shop.Tool; internal static class Program { public static void Main() { } }");
+        var sample = new SamplePackage("Shop.Tool", "1.0.0")
+            .WithMetadata("<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>")
+            .WithSources("net10.0", [sourcePath], toolSymbols, isTool: true)
+            .WithSources("net10.0", [sourcePath], SampleSymbols.Packed, assemblyName: "Shop.Library", isTool: true)
+            .WithFile("tools/net10.0/any/DotnetToolSettings.xml", $"<DotNetCliTool Version=\"1\"><Commands><Command Name=\"shop\" EntryPoint=\"{entryPoint}\" Runner=\"dotnet\" /></Commands></DotNetCliTool>");
+
+        var result = TestPackages.Read(sample, directory);
+
+        result.DebugInformation.Select(x => $"{x.AssemblyPath} {x.IsToolEntryPoint}").Should().Equal(expected);
+    }
+
+    [Test]
     public void Read_When_FolderHasPackages_Then_EachPackageShouldBeReadExceptSymbolPackages()
     {
         using var directory = new TemporaryDirectory();

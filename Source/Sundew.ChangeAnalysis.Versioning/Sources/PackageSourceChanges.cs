@@ -33,6 +33,12 @@ public sealed record PackageSourceChanges(string PackageId, ValueArray<SourceCha
     public bool HasProjectFromBase { get; init; }
 
     /// <summary>
+    /// Gets the names of the assemblies of a .NET tool of the package whose debug information names sources in the repository, so the changes of the sources tell what changed in them.
+    /// See <see cref="Packaging.PackageComparisonOptions.ToolAssembliesWithComparedSources"/>.
+    /// </summary>
+    public ValueArray<string> ToolAssembliesWithSources { get; init; } = ValueArray<string>.Empty;
+
+    /// <summary>
     /// Gets the level of the changes, which is the highest level among them.
     /// </summary>
     public ChangeLevel Level => this.Changes.Select(x => x.Level).DefaultIfEmpty(ChangeLevel.None).Max();

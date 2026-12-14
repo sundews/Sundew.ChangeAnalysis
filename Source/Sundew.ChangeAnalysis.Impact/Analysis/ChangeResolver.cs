@@ -285,9 +285,9 @@ internal sealed class ChangeResolver
 
     private bool ResolveDeletedFile(string path, string? oldText, CancellationToken cancellationToken)
     {
-        if (oldText == null)
+        if (oldText == null || !path.EndsWith(SourceFileExtension, StringComparison.OrdinalIgnoreCase))
         {
-            // What the file declared is not known, and neither is whether it was a source file at all.
+            // What the file declared is not known, and neither is whether it was a source file at all. A file that is not a C# source declares nothing.
             return false;
         }
 

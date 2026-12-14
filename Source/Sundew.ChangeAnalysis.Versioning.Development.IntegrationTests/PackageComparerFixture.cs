@@ -7,17 +7,39 @@
 
 namespace Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 
+using System;
+using System.Collections.Generic;
+using System.IO;
 using AwesomeAssertions;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 
 /// <summary>
-/// Tests the comparison of two versions of a package: the rules for frameworks, assemblies, dependencies and other files (MA01, MA02, MA04, MI01, MI02, MI03, PA07, PA08),
+/// Tests the comparison of two versions of a package: the rules for frameworks, assemblies, dependencies and other files (MA01, MA02, MA04, MI01, MI02, MI03, PA07, PA08, NO03),
 /// and the API of each framework as the code that targets it sees it.
 /// </summary>
 public class PackageComparerFixture
 {
     private const string Order = "namespace Shop; public class Order { public void Send() { } public void Cancel() { } }";
     private const string OrderWithoutCancel = "namespace Shop; public class Order { public void Send() { } }";
+
+    // The dependencies that the build of a tool writes, with the version of the package for its projects.
+    private const string DepsJson = """
+        {
+          "targets": {
+            ".NETCoreApp,Version=v10.0": {
+              "Shop.Tool/{version}": { "dependencies": { "Shop": "{version}", "Money": "1.0.0" }, "runtime": { "Shop.Tool.dll": { "assemblyVersion": "{version}.0", "fileVersion": "{version}.0" } } },
+              "Shop/{version}": { "runtime": { "Shop.dll": { "assemblyVersion": "{version}.0", "fileVersion": "{version}.0" } } },
+              "Money/1.0.0": { "runtime": { "lib/net10.0/Money.dll": { "assemblyVersion": "1.0.0.0", "fileVersion": "1.0.0.0" } } }
+            }
+          },
+          "libraries": {
+            "Shop.Tool/{version}": { "type": "project", "serviceable": false, "sha512": "" },
+            "Shop/{version}": { "type": "project", "serviceable": false, "sha512": "" },
+            "Money/1.0.0": { "type": "package", "serviceable": true, "sha512": "sha512-abc" }
+          }
+        }
+        """;
+
     private const string Amount = "namespace Money; public class Amount { }";
     private const string AmountWithCents = "namespace Money; public class Amount { public int Cents => 0; }";
     private const string OrderWithTotal = "namespace Shop; public class Order { public Money.Amount Total() => new Money.Amount(); }";
@@ -212,6 +234,22 @@ public class PackageComparerFixture
     }
 
     [Test]
+    public void Compare_When_TheApiIsNotComparedAndADependencyIsRaisedToANewMajorVersion_Then_ItShouldBeMinorWithWhatTheBuildTells()
+    {
+        var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", AmountWithCents);
+        var money2 = new SamplePackage("Money", "2.0.0").WithAssembly("net10.0", Amount);
+        var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money1.GetAssembly("net10.0")]).WithDependency("net10.0", "Money", "1.0.0");
+        var after = new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithTotal, references: [money2.GetAssembly("net10.0")]).WithDependency("net10.0", "Money", "2.0.0");
+
+        var result = TestPackages.Compare(before, after, PackageComparisonOptions.Default with { ComparesApi = false });
+
+        // Before the build there are no assemblies to tell whether the types of the dependency are in the public API, so its raise is taken for a minor change.
+        TestPackages.Format(result).Should().Equal("MI02 Money net10.0");
+        result.Findings[0].Message.Should().Be("The dependency on Money was raised from 1.0.0 to 2.0.0, a new major version, and whether its types are in the public API is not known before the build: compared with the packages of the build, it is a major change (MA04) when they are and its own public API has major changes.");
+        result.Notes.Should().ContainSingle().Which.Should().Contain("which is taken for a minor change of this package until the build tells whether its types are in the public API");
+    }
+
+    [Test]
     public void Compare_When_DependencyHasAnAssemblyOfAnotherName_Then_ItsAssembliesShouldTellWhetherItsTypesAreInTheApi()
     {
         var money1 = new SamplePackage("Money", "1.0.0").WithAssembly("net10.0", AmountWithCents, "Money.Core");
@@ -240,6 +278,92 @@ public class PackageComparerFixture
         result.Level.Should().Be(ChangeLevel.Patch);
         result.BasePackage.RepositoryCommit.Should().Be("1111111111");
         result.Package.RepositoryCommit.Should().Be("2222222222");
+    }
+
+    [Test]
+    public void Compare_When_TheSameSourcesArePackedAgain_Then_ThereShouldBeNoFinding()
+    {
+        // A build writes line endings, the order of documented members and the version into the deps.json of a tool as it likes, and builds a tool with other bytes each time.
+        var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order)
+            .WithFile("README.md", "# Shop\r\n\r\nOrders.\r\n")
+            .WithFile("lib/net10.0/Shop.xml", "<doc><members><member name=\"T:Shop.Order\">Order</member><member name=\"M:Shop.Order.Send\">Send</member></members></doc>")
+            .WithFile("tools/net10.0/any/Shop.Tool.deps.json", DepsJson.Replace("{version}", "1.0.0", StringComparison.Ordinal));
+        var after = new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", Order)
+            .WithFile("README.md", "# Shop\n\nOrders.\n")
+            .WithFile("lib/net10.0/Shop.xml", "<doc><members><member name=\"M:Shop.Order.Send\">Send</member><member name=\"T:Shop.Order\">Order</member></members></doc>")
+            .WithFile("tools/net10.0/any/Shop.Tool.deps.json", DepsJson.Replace("{version}", "1.0.1", StringComparison.Ordinal));
+
+        var result = TestPackages.Compare(before, after);
+
+        TestPackages.Format(result).Should().BeEmpty();
+        result.Level.Should().Be(ChangeLevel.None);
+    }
+
+    [Test]
+    public void Compare_When_OnlyTheLineEndingsOfAScriptOrTheBytesOfAFileThatIsNotUtf8Changed_Then_ItShouldBeAChange()
+    {
+        // The interpreter of a script reads its line endings, and two files that are not UTF-8 are only the same with the same bytes.
+        var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order).WithFile("tools/install.sh", "echo shop\r\n").WithFile("docs/latin1.txt", "caf\u00e9");
+        var after = new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", Order).WithFile("tools/install.sh", "echo shop\n").WithFile("docs/latin1.txt", "caf\u00e8");
+        var beforeLatin1 = TestPackages.Compare(
+            new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order).WithFile("docs/latin1.txt", [0x63, 0x61, 0x66, 0xE9]),
+            new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", Order).WithFile("docs/latin1.txt", [0x63, 0x61, 0x66, 0xE8]));
+
+        var result = TestPackages.Compare(before, after);
+
+        TestPackages.Format(result).Should().Equal("PA07 docs/latin1.txt", "PA07 tools/install.sh");
+        TestPackages.Format(beforeLatin1).Should().Equal("PA07 docs/latin1.txt");
+    }
+
+    [Test]
+    [Arguments("1.0.0", "1.0.1", "Money/1.0.0", "Money/1.0.1", "PA07 tools/net10.0/any/Shop.Tool.deps.json")]
+    [Arguments("1.0.0", "1.0.1", "Money/1.0.0", "Money/1.0.0", "")]
+    [Arguments("1.0.0", "1.0.0", "Money/1.0.0", "Money/1.0.0", "")]
+    public void Compare_When_TheDependenciesOfAToolChange_Then_OnlyThoseOtherThanItsProjectsShouldBeAChange(string baseVersion, string version, string baseMoney, string money, string expected)
+    {
+        // A package that the tool depends on is a change even when its version is that of the tool.
+        var before = new SamplePackage("Shop", baseVersion).WithAssembly("net10.0", Order).WithFile("tools/net10.0/any/Shop.Tool.deps.json", DepsJson.Replace("{version}", baseVersion, StringComparison.Ordinal).Replace("Money/1.0.0", baseMoney, StringComparison.Ordinal));
+        var after = new SamplePackage("Shop", version).WithAssembly("net10.0", Order).WithFile("tools/net10.0/any/Shop.Tool.deps.json", DepsJson.Replace("{version}", version, StringComparison.Ordinal).Replace("Money/1.0.0", money, StringComparison.Ordinal));
+
+        var result = TestPackages.Compare(before, after);
+
+        TestPackages.Format(result).Should().Equal(expected.Length == 0 ? [] : [expected]);
+    }
+
+    [Test]
+    [Arguments(true, new string[0])]
+    [Arguments(false, new[] { "PA07 tools/net10.0/any/Shop.Tool.dll", "PA07 tools/net10.0/any/de/Shop.Tool.resources.dll" })]
+    public void Compare_When_TheSameToolIsBuiltAgain_Then_ItsAssembliesShouldOnlyBeComparedWhenItsSourcesAreNot(bool comparesToolSources, string[] expected)
+    {
+        using var directory = new TemporaryDirectory();
+        var programPath = Path.Combine(directory.Path, "Program.cs");
+        File.WriteAllText(programPath, "namespace Shop.Tool; internal static class Program { public static void Main() { } }");
+        var before = new SamplePackage("Shop.Tool", "1.0.0").WithSources("net10.0", [programPath], SampleSymbols.Packed, isTool: true).WithFile("tools/net10.0/any/de/Shop.Tool.resources.dll", "1.0.0");
+        var after = new SamplePackage("Shop.Tool", "1.0.1").WithSources("net10.0", [programPath], SampleSymbols.Packed, isTool: true).WithFile("tools/net10.0/any/de/Shop.Tool.resources.dll", "1.0.1");
+
+        // A build compiles an assembly with other bytes every time.
+        var result = TestPackages.Compare(before, after, new PackageComparisonOptions { ToolAssembliesWithComparedSources = comparesToolSources ? new HashSet<string> { "Shop.Tool" } : new HashSet<string>() });
+
+        TestPackages.Format(result).Should().Equal(expected);
+    }
+
+    [Test]
+    [Arguments("1.0.0", "1.0.1", true, "NO03")]
+    [Arguments("1.0.0", "1.0.1", false, "PA08")]
+    [Arguments("0.9.0", "1.0.1", true, "MI02")]
+    [Arguments("[1.0.0]", "[1.0.1]", true, "NO03")]
+    [Arguments("1.0.0", "[1.0.1]", true, "PA08")]
+    [Arguments("[1.0.0, 2.0.0)", "1.0.1", true, "PA08")]
+    [Arguments("[1.0.0, 2.0.0)", "[1.0.1, 2.0.0)", true, "PA08")]
+    public void Compare_When_ADependencyOnAPackageThatSharesTheVersionIsRaisedWithIt_Then_ItShouldBeNoChange(string baseVersion, string version, bool sharesVersion, string expectedRule)
+    {
+        var before = new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order).WithDependency("net10.0", "Shop.Money", baseVersion);
+        var after = new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", Order).WithDependency("net10.0", "Shop.Money", version);
+        var options = new PackageComparisonOptions { SharedVersionPackageIds = sharesVersion ? new HashSet<string> { "Shop", "Shop.Money" } : new HashSet<string>() };
+
+        var result = TestPackages.Compare(before, after, options);
+
+        TestPackages.Format(result).Should().Equal($"{expectedRule} Shop.Money net10.0");
     }
 
     [Test]

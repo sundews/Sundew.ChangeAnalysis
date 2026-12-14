@@ -27,4 +27,12 @@ public sealed record SourceComparisonOptions(string RepositoryPath)
     /// It is <c>false</c> when they are compared with their sources at the base, see <see cref="SourceBaseComparer"/>.
     /// </summary>
     public bool ComparesPackages { get; init; } = true;
+
+    /// <summary>
+    /// Gets a value indicating whether the public API of the packages is compared, which tells what a change of a declaration does to it.
+    /// It is <c>false</c> for packages that were made from the evaluation of their projects before a build, see <see cref="Packaging.Package.IsFromProject"/>:
+    /// a changed declaration is then still a patch change, and the messages say that the public API is compared after the build.
+    /// A change of only documentation comments of an assembly whose build writes a documentation file is then a change of the files of the package (PA07), as the documentation file that a build packs would tell.
+    /// </summary>
+    public bool ComparesApi { get; init; } = true;
 }
