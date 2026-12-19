@@ -31,6 +31,21 @@ public sealed record PackageComparison(Package BasePackage, Package Package, Val
     public bool IsBaseVersionKnown { get; init; } = true;
 
     /// <summary>
+    /// Gets a value indicating whether the public API of the assemblies was compared, which it is not for a package without assemblies, see <see cref="Package.Api"/>.
+    /// </summary>
+    public bool IsApiCompared { get; init; } = true;
+
+    /// <summary>
+    /// Gets why the public API was not compared, when a reason is known, such as why the assemblies of the projects could not be compiled, or <c>null</c>.
+    /// </summary>
+    public string? ApiNote { get; init; }
+
+    /// <summary>
+    /// Gets the package that the public API was compared with, when it is not <see cref="BasePackage"/>, or <c>null</c>.
+    /// </summary>
+    public Package? ApiBasePackage { get; init; }
+
+    /// <summary>
     /// Gets the level of the differences, which is the highest level among them.
     /// It is <see cref="ChangeLevel.None"/> when nothing that the comparison sees differs: it does not see the bodies of members, which changes in source do.
     /// </summary>

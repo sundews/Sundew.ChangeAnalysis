@@ -22,9 +22,40 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\Sundew.ChangeAnalysis.BuildHost\Sundew.ChangeAnalysis.BuildHost.csproj" ReferenceOutputAssembly="false" SkipGetTargetFrameworkProperties="true" Private="false" />
     <ProjectReference Include="..\Sundew.ChangeAnalysis.Git\Sundew.ChangeAnalysis.Git.csproj" />
     <ProjectReference Include="..\Sundew.ChangeAnalysis.ToolHost\Sundew.ChangeAnalysis.ToolHost.csproj" />
     <ProjectReference Include="..\Sundew.ChangeAnalysis.Versioning\Sundew.ChangeAnalysis.Versioning.csproj" />
   </ItemGroup>
+
+  <!--
+    The build host, which runs MSBuild for the prediction, is a process of its own with its own runtime configuration, so its files travel in BuildHost/ next to the tool and
+    none of its assemblies is referenced. The protocol is compiled into both.
+  -->
+  <ItemGroup>
+    <Compile Include="..\Sundew.ChangeAnalysis.BuildHost\Protocol.cs" Link="BuildHost\Protocol.cs" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <BuildHostOutputPath>$(MSBuildThisFileDirectory)..\Sundew.ChangeAnalysis.BuildHost\bin\$(Configuration)\net8.0\</BuildHostOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.dll;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.deps.json;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.runtimeconfig.json;$(BuildHostOutputPath)Microsoft.Build.Locator.dll;$(BuildHostOutputPath)Sva.DesignTime.targets"
+          Link="BuildHost\%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest"
+          CopyToPublishDirectory="PreserveNewest"
+          Visible="false" />
+  </ItemGroup>
+
+  <!-- The host must not bring assemblies that the SDK or the tool have, which would be loaded instead of those of the SDK. -->
+  <Target Name="CheckBuildHostFiles" AfterTargets="Publish">
+    <ItemGroup>
+      <ForeignBuildHostFile Include="$(PublishDir)BuildHost\Microsoft.Build.dll;$(PublishDir)BuildHost\Microsoft.Build.Framework.dll;$(PublishDir)BuildHost\Microsoft.Build.Tasks.Core.dll;$(PublishDir)BuildHost\Microsoft.Build.Utilities.Core.dll;$(PublishDir)BuildHost\Microsoft.CodeAnalysis*.dll;$(PublishDir)BuildHost\NuGet.*.dll" />
+      <ForeignBuildHostFile Remove="@(ForeignBuildHostFile)" Condition="!Exists('%(FullPath)')" />
+    </ItemGroup>
+    <Error Condition="'@(ForeignBuildHostFile)' != ''" Text="The build host must not ship @(ForeignBuildHostFile), which MSBuild of the SDK provides." />
+    <Error Condition="!Exists('$(PublishDir)BuildHost\Sundew.ChangeAnalysis.BuildHost.dll') or !Exists('$(PublishDir)BuildHost\Sva.DesignTime.targets')" Text="The build host is missing from $(PublishDir)BuildHost." />
+  </Target>
 
 </Project>

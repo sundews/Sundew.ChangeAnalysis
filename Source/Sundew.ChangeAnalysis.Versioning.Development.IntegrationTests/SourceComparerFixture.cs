@@ -182,14 +182,43 @@ public class SourceComparerFixture
     }
 
     [Test]
-    public void Compare_When_TheApiIsNotCompared_Then_AChangedBodyShouldSaySoAndThatTheBuildComparesIt()
+    public void Compare_When_TheApiIsNotCompared_Then_AChangedBodyShouldSaySo()
     {
         using var repository = new SampleRepository();
         var (change, package) = repository.Change(OrderPath, Order, Order.Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
 
         var result = SourceComparer.Compare(new ChangeSet(change), [package], repository.Options with { ComparesApi = false });
 
-        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Message.Should().Be("The method 'Shop.Order.Send' changed, and the public API is not compared before the build: sva --packages compares it after the build.");
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Message.Should().Be("The method 'Shop.Order.Send' changed, and the public API is not compared, so the change is taken to leave it as it is.");
+    }
+
+    [Test]
+    [Arguments("Shop", "and the public API is not compared, so the change is taken to leave it as it is.")]
+    [Arguments("Billing", "and the public API shows no difference for it.")]
+    public void Compare_When_APackageHasNoApiToCompare_Then_OnlyItsChangedBodyShouldSayThatTheApiIsNotCompared(string packageWithoutApi, string expectedEnd)
+    {
+        using var repository = new SampleRepository();
+        var (change, package) = repository.Change(OrderPath, Order, Order.Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
+
+        var result = SourceComparer.Compare(new ChangeSet(change), [package], repository.Options with { PackagesWithoutApi = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { packageWithoutApi } });
+
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Message.Should().EndWith(expectedEnd);
+    }
+
+    [Test]
+    [Arguments(true, "NO01")]
+    [Arguments(false, "PA07")]
+    public void Compare_When_OnlyADocumentationCommentChangedAndTheApiIsCompared_Then_ItShouldBeAPatchWhenTheDocumentationFilesAreNotCompared(bool comparesDocumentationFiles, string expectedRule)
+    {
+        using var repository = new SampleRepository();
+        var documented = Order.Replace("    public void Send() { }", "    /// <summary>Sends the order.</summary>\n    public void Send() { }");
+        var (change, package) = repository.Change(OrderPath, documented, documented.Replace("Sends the order.", "Sends the order to the shop."));
+        package = package with { DebugInformation = package.DebugInformation.Select(x => x with { HasDocumentationFile = true }).ToValueArray() };
+
+        var result = SourceComparer.Compare(new ChangeSet(change), [package], repository.Options with { ComparesDocumentationFiles = comparesDocumentationFiles });
+
+        // A prediction compiles the API, and the documentation file that the build writes is not there to compare, so its change is told by the sources.
+        result.GetPackage("Shop")!.Changes.Should().ContainSingle().Which.Rule.Id.Should().Be(expectedRule);
     }
 
     [Test]

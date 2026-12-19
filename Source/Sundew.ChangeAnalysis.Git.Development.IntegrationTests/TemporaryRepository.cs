@@ -20,16 +20,19 @@ internal sealed class TemporaryRepository : IDisposable
     private static readonly UTF8Encoding Utf8 = new(false);
 
     private readonly string directory;
+    private readonly string repositoryDirectory;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="TemporaryRepository"/> class.
     /// </summary>
     /// <param name="isRepository">A value indicating whether the directory is made a git repository.</param>
-    public TemporaryRepository(bool isRepository = true)
+    /// <param name="folder">The folder of the repository in the temporary directory, so that files can be written above the repository, or <c>null</c> for the temporary directory itself.</param>
+    public TemporaryRepository(bool isRepository = true, string? folder = null)
     {
         this.directory = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Sundew.ChangeAnalysis.Git", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(this.directory);
-        this.Path = this.directory;
+        this.repositoryDirectory = folder == null ? this.directory : System.IO.Path.Combine(this.directory, folder);
+        Directory.CreateDirectory(this.repositoryDirectory);
+        this.Path = this.repositoryDirectory;
         if (isRepository)
         {
             this.Git("init", "--initial-branch=main");
@@ -43,6 +46,7 @@ internal sealed class TemporaryRepository : IDisposable
     private TemporaryRepository(string directory)
     {
         this.directory = directory;
+        this.repositoryDirectory = directory;
         this.Path = directory;
         this.Configure();
         this.Path = System.IO.Path.GetFullPath(this.Git("rev-parse", "--show-toplevel").Trim());
@@ -102,7 +106,7 @@ internal sealed class TemporaryRepository : IDisposable
     {
         var startInfo = new ProcessStartInfo("git")
         {
-            WorkingDirectory = this.directory,
+            WorkingDirectory = this.repositoryDirectory,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             StandardOutputEncoding = Utf8,

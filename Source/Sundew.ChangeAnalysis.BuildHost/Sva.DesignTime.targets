@@ -1,0 +1,15 @@
+<Project>
+  <!--
+    Imported by sva's build host before Microsoft.Common.CurrentVersion.targets, as CustomBeforeMicrosoftCommonTargets, in the design-time builds that give the arguments of the compiler.
+    What such a build writes to the intermediate and output folders goes to a folder of sva's own, so that nothing in the repository is written, not even an empty folder:
+    the hash of the path of the project keeps two projects of the same name apart. A project that references another asks it for its paths with the same properties, so it gets these.
+    The file that the project itself sets as CustomBeforeMicrosoftCommonTargets, if any, is imported as well.
+  -->
+  <PropertyGroup>
+    <_SvaProjectRoot>$(SvaIntermediateRoot)\$(MSBuildProjectName)-$([MSBuild]::StableStringHash($(MSBuildProjectFullPath)))\</_SvaProjectRoot>
+    <IntermediateOutputPath>$(_SvaProjectRoot)obj\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
+    <OutputPath>$(_SvaProjectRoot)bin\$(Configuration)\$(TargetFramework)\</OutputPath>
+    <OutDir>$(OutputPath)</OutDir>
+  </PropertyGroup>
+  <Import Project="$(SvaChainedCustomBeforeMicrosoftCommonTargets)" Condition="'$(SvaChainedCustomBeforeMicrosoftCommonTargets)' != '' and Exists('$(SvaChainedCustomBeforeMicrosoftCommonTargets)')" />
+</Project>

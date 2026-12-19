@@ -39,7 +39,10 @@ public static class PackageComparer
         options ??= PackageComparisonOptions.Default;
         var notes = new List<string>();
         var findings = new FindingList();
-        var baseLoader = new PackageAssemblyLoader(basePackage, options.BaseDependencySources, notes);
+
+        // The public API is compared with the package that options give, such as the package of a release for a package that was compiled from its projects, and the rest with the base package.
+        var apiBase = options.ApiBase ?? basePackage;
+        var baseLoader = new PackageAssemblyLoader(apiBase, options.BaseDependencySources, notes);
         var loader = new PackageAssemblyLoader(package, options.DependencySources, notes);
         var baseFrameworks = basePackage.Frameworks.Select(x => x.Framework).ToList();
         var frameworks = package.Frameworks.Select(x => x.Framework).ToList();
@@ -69,20 +72,46 @@ public static class PackageComparer
             findings.Add(new PackageDifference.FrameworkAdded(framework));
         }
 
-        // A package that was made from its project has no assemblies, so there is no API to compare.
-        var comparesApi = options.ComparesApi && !basePackage.IsFromProject && !package.IsFromProject;
+        // A package without assemblies, such as one that was made from its project without compiling it, has no API to compare.
+        var comparesApi = options.ComparesApi && HasAssemblies(apiBase) && HasAssemblies(package);
+        var apiSupported = ReferenceEquals(apiBase, basePackage) ? supported : GetSupported(apiBase, package);
         if (comparesApi)
         {
-            CompareAssemblies(supported, baseLoader, loader, findings, options, cancellationToken);
+            CompareAssemblies(apiSupported, baseLoader, loader, findings, options, package.Api is PackageApi.Predicted ? basePackage : null, notes, cancellationToken);
         }
 
         // A package without assemblies, such as one that only brings others, still has dependencies for frameworks.
         var dependencyFrameworks = supported.Count > 0 || baseFrameworks.Count > 0
             ? supported.Select(x => x.Consumer).ToList()
             : basePackage.DependencyGroups.Select(x => x.Framework).Union(package.DependencyGroups.Select(x => x.Framework)).OrderBy(x => x.GetShortFolderName(), StringComparer.Ordinal).ToList();
-        CompareDependencies(basePackage, package, dependencyFrameworks, supported, baseLoader, loader, findings, options with { ComparesApi = comparesApi }, notes, cancellationToken);
+        CompareDependencies(basePackage, package, dependencyFrameworks, apiSupported, baseLoader, loader, findings, options with { ComparesApi = comparesApi }, notes, cancellationToken);
         CompareFiles(basePackage, package, findings, options);
-        return new PackageComparison(basePackage, package, findings.ToValueArray(), notes.Distinct(StringComparer.Ordinal).ToValueArray());
+        return new PackageComparison(basePackage, package, findings.ToValueArray(), notes.Distinct(StringComparer.Ordinal).ToValueArray())
+        {
+            IsApiCompared = comparesApi,
+            ApiNote = package.Api is PackageApi.NotPredicted notPredicted ? notPredicted.Reason : apiBase.Api is PackageApi.NotPredicted baseNotPredicted ? baseNotPredicted.Reason : null,
+            ApiBasePackage = comparesApi && !ReferenceEquals(apiBase, basePackage) ? apiBase : null,
+        };
+    }
+
+    private static bool HasAssemblies(Package package)
+    {
+        return package.Api is PackageApi.Assemblies or PackageApi.Predicted;
+    }
+
+    private static List<(NuGetFramework Consumer, NuGetFramework Base, NuGetFramework Current)> GetSupported(Package basePackage, Package package)
+    {
+        // The frameworks whose assemblies both versions have, for code that targets either.
+        var supported = new List<(NuGetFramework Consumer, NuGetFramework Base, NuGetFramework Current)>();
+        foreach (var consumer in basePackage.Frameworks.Select(x => x.Framework).Union(package.Frameworks.Select(x => x.Framework)).OrderBy(x => x.GetShortFolderName(), StringComparer.Ordinal))
+        {
+            if (PackageAssemblyLoader.GetNearest(basePackage, consumer)?.Framework is { } baseFramework && PackageAssemblyLoader.GetNearest(package, consumer)?.Framework is { } framework)
+            {
+                supported.Add((consumer, baseFramework, framework));
+            }
+        }
+
+        return supported;
     }
 
     private static void CompareAssemblies(
@@ -91,6 +120,8 @@ public static class PackageComparer
         PackageAssemblyLoader loader,
         FindingList findings,
         PackageComparisonOptions options,
+        Package? projectBase,
+        List<string> notes,
         CancellationToken cancellationToken)
     {
         var comparisons = new Dictionary<(NuGetFramework Base, NuGetFramework Current, string FileName), ApiComparison>();
@@ -100,6 +131,14 @@ public static class PackageComparer
             var assemblies = loader.Load(framework).Assemblies;
             foreach (var fileName in baseAssemblies.Keys.Where(x => !assemblies.ContainsKey(x)).Order(StringComparer.OrdinalIgnoreCase))
             {
+                // The assemblies that are compiled from projects are those that the projects build. One of the release that the project did not build at the base either was packed by other means,
+                // such as items or targets of the project, so whether it is still packed is not known.
+                if (projectBase != null && !projectBase.DebugInformation.Any(x => !x.IsTool && string.Equals(x.FileName, fileName, StringComparison.OrdinalIgnoreCase)))
+                {
+                    notes.Add($"lib/{baseFramework.GetShortFolderName()}/{fileName} of the release is not built by the project, so its API is not compared.");
+                    continue;
+                }
+
                 findings.Add(new PackageDifference.AssemblyRemoved(fileName), fileName, consumer);
             }
 
@@ -203,7 +242,7 @@ public static class PackageComparer
         }
         else
         {
-            var comparison = Compare(basePackage, package, options with { ComparesDependencyApis = false }, cancellationToken);
+            var comparison = Compare(basePackage, package, options with { ComparesDependencyApis = false, ApiBase = null }, cancellationToken);
             level = comparison.Findings
                 .Where(x => x.Assembly != null || x.Rule == VersioningRules.TargetFrameworkDropped)
                 .Select(x => x.Level)

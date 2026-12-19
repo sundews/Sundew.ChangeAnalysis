@@ -9,10 +9,12 @@ namespace Sundew.ChangeAnalysis.Versioning.Tool;
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using NuGet.Frameworks;
 using NuGet.Versioning;
 using Sundew.Base;
 using Sundew.Base.Collections.Immutable;
@@ -21,9 +23,11 @@ using Sundew.ChangeAnalysis.Changes;
 using Sundew.ChangeAnalysis.Declarations;
 using Sundew.ChangeAnalysis.Git;
 using Sundew.ChangeAnalysis.ToolHost;
+using Sundew.ChangeAnalysis.Versioning.DesignTime;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 using Sundew.ChangeAnalysis.Versioning.Projects;
 using Sundew.ChangeAnalysis.Versioning.Sources;
+using Sundew.ChangeAnalysis.Versioning.Tool.BuildHost;
 
 /// <summary>
 /// Tells whether the changes since the last release are major, minor or patch changes, and checks the versions of the packages against them:
@@ -34,23 +38,29 @@ internal static class Program
 {
     private const int Succeeded = 0;
     private const int Failed = 1;
+    private const int AboveMaxBump = 2;
     private const string ErrorCode = "SVA1001";
+    private const string MaxBumpErrorCode = "SVA1002";
     private const string WarningCode = "SVA1003";
     private const string SymbolsPackageExtension = ".snupkg";
     private const int MaximumFilesInMessage = 5;
     private const int ShortCommitLength = 7;
-    private const string NuGetConfigFileName = "NuGet.Config";
     private static readonly char[] RevisionCharacters = ['~', '^', ':'];
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly ToolDiagnostics Diagnostics = new("Sundew.ChangeAnalysis.Versioning", Console.Error);
+    private static TextWriter bumpOutput = Console.Out;
 
     /// <summary>
     /// Runs the tool.
     /// </summary>
     /// <param name="args">The command line arguments, see <see cref="ToolArguments.Usage"/>.</param>
-    /// <returns>Zero when the comparison ran, and one when it could not run.</returns>
+    /// <returns>Zero when the comparison ran, one when it could not run, and two when the changes need a bump above <c>--max-bump</c>.</returns>
     public static async Task<int> Main(string[] args)
     {
+        // The standard output has the bump alone. Whatever else writes to the console, such as a source generator that the prediction runs in this process, writes to the standard error,
+        // as a build does not show it to its caller either.
+        bumpOutput = Console.Out;
+        Console.SetOut(Console.Error);
         using var cancellationTokenSource = new CancellationTokenSource();
         Console.CancelKeyPress += (_, eventArgs) =>
         {
@@ -97,7 +107,7 @@ internal static class Program
             ProjectContext? baselineProjectContext = null;
             if (arguments.ProjectsPath != null)
             {
-                var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath, null, null, null, null, cancellationToken).ConfigureAwait(false);
+                var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath, null, null, null, null, false, cancellationToken).ConfigureAwait(false);
                 if (!sidesResult.TryGet(out var sides, out var sidesError))
                 {
                     return Fail(sidesError);
@@ -144,8 +154,8 @@ internal static class Program
 
         var changeBase = changeSet.Bases.FirstOrDefault();
 
-        // Without packages of a release, the packages are compared with their sources as they were at the base.
-        var foundVersion = GetVersion(changeSet.Bases);
+        // Without packages of a release, the packages are compared with their sources as they were at the base. The version that the base was released as, when it is given, is that of the release.
+        var foundVersion = arguments.BaseVersion ?? GetVersion(changeSet.Bases);
 
         // The projects at the base tell which of its packages are not packed anymore, unless a package of the build has the id.
         ProjectContext? projectContext = null;
@@ -156,7 +166,7 @@ internal static class Program
                 return Fail($"The change source '{scheme}' cannot give the files of the base of its changes, so the projects at the base cannot be evaluated for --projects.");
             }
 
-            var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath, rootDirectory, treeSource, changeBase, foundVersion, cancellationToken).ConfigureAwait(false);
+            var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath, rootDirectory, treeSource, changeBase, foundVersion, false, cancellationToken).ConfigureAwait(false);
             if (!sidesResult.TryGet(out var sides, out var sidesError))
             {
                 return Fail(sidesError);
@@ -171,20 +181,14 @@ internal static class Program
 
         // A package is looked for in the NuGet sources that a restore of its project uses.
         var settingsDirectories = packages.ToDictionary(x => x.Id, x => GetSettingsDirectories(sourceComparison.GetPackage(x.Id), Path.GetFullPath(arguments.RepositoryPath)), StringComparer.OrdinalIgnoreCase);
-        var feedsByDirectory = new Dictionary<string, NuGetFeeds>(PathComparer);
-        try
+        if (!ReleaseBaseline.Create(settingsDirectories.Values.SelectMany(x => x), cancellationToken).TryGet(out var releaseBaseline, out var feedsError))
         {
-            foreach (var directory in settingsDirectories.Values.SelectMany(x => x).Distinct(PathComparer))
-            {
-                if (!NuGetFeeds.Create(directory, Path.Combine(Path.GetTempPath(), "Sundew.ChangeAnalysis.Versioning", Guid.NewGuid().ToString("N")), cancellationToken).TryGet(out var directoryFeeds, out var feedsError))
-                {
-                    return Fail(feedsError);
-                }
+            return Fail(feedsError);
+        }
 
-                feedsByDirectory.Add(directory, directoryFeeds);
-            }
-
-            var feeds = feedsByDirectory.Values.ToList();
+        using (releaseBaseline)
+        {
+            var feeds = releaseBaseline.Feeds;
             var sourceContext = new SourceContext(changeBase, changeSet.FileChanges.Count, sourceComparison, feeds);
             if (givenBaseline != null)
             {
@@ -210,58 +214,34 @@ internal static class Program
 
             if (foundVersion is not { } baseVersion)
             {
-                return Fail($"The base {Describe(changeBase)} of the changes has no version in its name, so which packages consumers have is not known: give them with --baseline, name the tag of a release with --since tag:<pattern>, or compare with the sources with --base sources.");
+                return Fail($"The base {Describe(changeBase)} of the changes has no version in its name, so which packages consumers have is not known: give them with --baseline, name the tag of a release with --since tag:<pattern>, give the version that the base was released as with --base-version, or compare with the sources with --base sources.");
             }
 
             // The packages of a release are those of its version. A package whose projects were all added since is new, and the release did not have it,
             // and so is one that no source has any version of, unless a project of it was there at the base.
-            var foundBaseline = new List<Package>();
-            var missing = new List<string>();
-            var versionRange = new VersionRange(baseVersion, true, baseVersion, true);
-            foreach (var package in packages)
-            {
-                // The sources of a restore of each project of the package, the one that packs it first.
-                var packageFeeds = settingsDirectories[package.Id].Select(x => feedsByDirectory[x]).ToList();
-                var sourceChanges = sourceComparison.GetPackage(package.Id);
-                if ((globalPackages.Find(package.Id, versionRange) ?? packageFeeds.Select(x => x.Find(package.Id, versionRange)).FirstOrDefault(x => x != null)) is { } basePackage)
-                {
-                    foundBaseline.Add(basePackage);
-                }
-                else if (sourceChanges is { IsAddedSinceBase: true, HasProjectFromBase: false })
-                {
-                    continue;
-                }
-                else if (sourceChanges?.HasProjectFromBase != true && !globalPackages.Contains(package.Id) && packageFeeds.All(x => x.IsUnknown(package.Id)))
-                {
-                    Diagnostics.WriteWarning(WarningCode, $"{package.Id} is in neither the global packages folder nor the NuGet sources of the repository ({DescribeSources(packageFeeds)}), and no project of it is known to have been there at {Describe(changeBase)}, so it is taken to be new since then.");
-                }
-                else
-                {
-                    missing.Add($"{package.Id} {baseVersion.ToNormalizedString()}");
-                }
-            }
-
-            if (missing.Count > 0)
+            var findResult = releaseBaseline.Find(
+                packages,
+                baseVersion,
+                x => settingsDirectories[x.Id],
+                x => sourceComparison.GetPackage(x.Id) is { IsAddedSinceBase: true, HasProjectFromBase: false },
+                x => sourceComparison.GetPackage(x.Id)?.HasProjectFromBase == true,
+                globalPackages,
+                Describe(changeBase),
+                x => Diagnostics.WriteWarning(WarningCode, x));
+            if (!findResult.TryGet(out var foundBaseline, out var missing))
             {
                 WriteProblems(feeds);
-                var sourceNames = DescribeSources(feeds);
-                return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({sourceNames}). Give them with --baseline, or compare with the sources with --base sources.");
+                return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({ReleaseBaseline.DescribeSources(feeds)}). Give them with --baseline, or compare with the sources with --base sources.");
             }
 
             // A package of the release that was not found was taken to be new above.
             return Finish(arguments, packages, foundBaseline, [globalPackages, .. feeds], sourceContext, _ => true, projectContext, cancellationToken);
         }
-        finally
-        {
-            foreach (var directoryFeeds in feedsByDirectory.Values)
-            {
-                directoryFeeds.Dispose();
-            }
-        }
     }
 
     private static async Task<int> PredictAsync(ToolArguments arguments, CancellationToken cancellationToken)
     {
+        var globalPackages = new GlobalPackagesFolder(GlobalPackagesFolder.GetDefaultPath());
         if (!CreateChangeSource(arguments).TryGet(out var createdChangeSource, out var changeSourceError))
         {
             return Fail(changeSourceError);
@@ -292,13 +272,17 @@ internal static class Program
         }
 
         var changeBase = changeSet?.Bases.FirstOrDefault();
-        var baseVersion = changeSet == null ? null : GetVersion(changeSet.Bases);
-        var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath!, rootDirectory, treeSource, changeBase, baseVersion, cancellationToken).ConfigureAwait(false);
+        var baseVersion = changeSet == null ? null : arguments.BaseVersion ?? GetVersion(changeSet.Bases);
+
+        // With --base sources, the public API is compared with the projects at the base, compiled from the copy of the base that they are evaluated in, which is kept until then.
+        var comparesApiWithSources = arguments.Base == BaseKind.Sources;
+        var sidesResult = await EvaluateProjectsAsync(arguments.ProjectsPath!, rootDirectory, treeSource, changeBase, baseVersion, comparesApiWithSources, cancellationToken).ConfigureAwait(false);
         if (!sidesResult.TryGet(out var sides, out var sidesError))
         {
             return Fail(sidesError);
         }
 
+        using var baseTree = sides.Tree;
         WriteProjectNotes(sides, null);
         var packages = sides.HeadPackages;
         var baseline = sides.BasePackages ?? ValueArray<Package>.Empty;
@@ -332,11 +316,272 @@ internal static class Program
             return Finish(arguments, packages, _ => null, [], null, _ => false, projectContext);
         }
 
-        // The packages of the projects map the changed files to the packages as the debug information of a build does, and their API is not compared.
-        var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(rootDirectory) { ComparesPackages = true, ComparesApi = false }, cancellationToken);
-        var sourceContext = new SourceContext(changeBase, changeSet.FileChanges.Count, sourceComparison, []);
+        // The public API of a package is compared with the package of the release, which only a base with a version has. The packages that the base did not pack are first releases.
         var baseIds = baseline.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return Finish(arguments, packages, baseline, [], sourceContext, package => !baseIds.Contains(package.Id), projectContext, cancellationToken);
+        IReadOnlyList<Package> apiBaseline = [];
+        IReadOnlyList<NuGetFeeds> feeds = [];
+        ReleaseBaseline? releaseBaseline = null;
+        try
+        {
+            if (baseVersion == null && !comparesApiWithSources)
+            {
+                Diagnostics.WriteWarning(WarningCode, $"The base {Describe(changeBase)} has no version, so there is no release to compare the public API with: a changed declaration is taken to leave the API as it is. The version that a base was released as is given with --base-version, and --base sources compares with the projects at the base instead.");
+            }
+            else if (comparesApiWithSources && baseTree != null && packages.Where(x => baseIds.Contains(x.Id) && x.Frameworks.Count > 0).ToList() is { Count: > 0 } sourceComparedPackages)
+            {
+                // The projects at the base are restored in their copy and compiled in the same way as the projects, and no package of the release is read, so what only the packages of a build have is not compared.
+                Console.Error.WriteLine($"The public API is compared with that of the projects at {Describe(changeBase)}, which are restored in a temporary copy and compiled as the projects are (--base sources), so no package of the release is read: what only the packages of a build have, such as assemblies and files that targets add when packing, is not compared.");
+                var comparedIds = sourceComparedPackages.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var baseSources = new BaseSources(baseTree, Describe(changeBase), GetRelativeDirectory(rootDirectory, arguments.ProjectsPath!), baseline, baseline.Where(x => comparedIds.Contains(x.Id) && x.Frameworks.Count > 0).ToList());
+
+                // Whether a build has the type helper of WPF only a build tells, so neither side has it.
+                var predictionResult = await PredictApiAsync(arguments.ProjectsPath!, packages, sourceComparedPackages, sides.Head, _ => false, baseSources, cancellationToken).ConfigureAwait(false);
+                if (!predictionResult.TryGet(out var prediction, out var predictionError))
+                {
+                    return Fail(predictionError);
+                }
+
+                packages = prediction.Packages;
+                baseline = prediction.BasePackages ?? baseline;
+                projectContext = projectContext with { Sdk = prediction.Sdk, ComparesApiWithSources = true };
+            }
+            else if (!comparesApiWithSources && baseVersion != null && packages.Where(x => baseIds.Contains(x.Id) && x.Frameworks.Count > 0).ToList() is { Count: > 0 } comparedPackages)
+            {
+                // The packages of the release are looked for first, since without them the API cannot be compared, which is what the projects are compiled for.
+                var settingsDirectories = comparedPackages.ToDictionary(x => x.Id, x => (IReadOnlyList<string>)[ReleaseBaseline.GetSettingsDirectory(x.Source)], StringComparer.OrdinalIgnoreCase);
+                if (!ReleaseBaseline.Create(settingsDirectories.Values.SelectMany(x => x), cancellationToken).TryGet(out releaseBaseline, out var feedsError))
+                {
+                    return Fail(feedsError);
+                }
+
+                feeds = releaseBaseline.Feeds;
+                var findResult = releaseBaseline.Find(comparedPackages, baseVersion, x => settingsDirectories[x.Id], _ => false, _ => true, globalPackages, Describe(changeBase), x => Diagnostics.WriteWarning(WarningCode, x));
+                if (!findResult.TryGet(out var foundBaseline, out var missing))
+                {
+                    WriteProblems(feeds);
+                    return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({ReleaseBaseline.DescribeSources(feeds)}), so the public API cannot be compared with them.");
+                }
+
+                apiBaseline = foundBaseline;
+                var predictionResult = await PredictApiAsync(arguments.ProjectsPath!, packages, comparedPackages, sides.Head, GetKeepsXamlTypeHelper(comparedPackages, foundBaseline), null, cancellationToken).ConfigureAwait(false);
+                if (!predictionResult.TryGet(out var prediction, out var predictionError))
+                {
+                    return Fail(predictionError);
+                }
+
+                packages = prediction.Packages;
+                projectContext = projectContext with { Sdk = prediction.Sdk };
+            }
+
+            // The packages of the projects map the changed files to the packages as the debug information of a build does. The API of a package that was not compiled is not compared,
+            // and the documentation file that a build writes is not there to compare.
+            var packagesWithoutApi = packages.Where(x => x.Api is not PackageApi.Predicted).Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(rootDirectory) { ComparesPackages = true, PackagesWithoutApi = packagesWithoutApi, ComparesDocumentationFiles = false }, cancellationToken);
+            var sourceContext = new SourceContext(changeBase, changeSet.FileChanges.Count, sourceComparison, feeds);
+            return Finish(arguments, packages, baseline, [globalPackages, .. feeds], sourceContext, package => !baseIds.Contains(package.Id), projectContext, apiBaseline, cancellationToken);
+        }
+        finally
+        {
+            releaseBaseline?.Dispose();
+        }
+    }
+
+    private static async Task<R<(ValueArray<Package> Packages, ValueArray<Package>? BasePackages, PredictionSdk Sdk), string>> PredictApiAsync(
+        string projectsPath,
+        ValueArray<Package> packages,
+        IReadOnlyList<Package> comparedPackages,
+        IReadOnlyList<EvaluatedProject> projects,
+        Func<DesignTimeUnit, bool> keepsXamlTypeHelper,
+        BaseSources? baseSources,
+        CancellationToken cancellationToken)
+    {
+        // MSBuild of the SDK that the projects choose runs in a process of its own, on the runtime of that SDK.
+        var fullPath = Path.GetFullPath(projectsPath);
+        var projectsDirectory = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath)!;
+        if (!(await SdkLocator.ResolveAsync(projectsDirectory, cancellationToken).ConfigureAwait(false)).TryGet(out var sdk, out var sdkError))
+        {
+            return R.Error(sdkError.Message);
+        }
+
+        WriteGlobalJsonWarnings(projectsDirectory, projects.Select(x => x.ProjectFilePath));
+        var compilerVersion = typeof(Microsoft.CodeAnalysis.Compilation).Assembly.GetName().Version;
+        if (sdk.CompilerVersion != null && compilerVersion != null && sdk.CompilerVersion > compilerVersion)
+        {
+            Diagnostics.WriteWarning(WarningCode, $"The compiler {sdk.CompilerProductVersion ?? sdk.CompilerVersion.ToString()} of the SDK {sdk.Version} is newer than the one of sva, {compilerVersion}: source generators that were built for it are not run, and newer language features are not known, so the API of a package that needs them is not compared. Update sva.");
+        }
+
+        // The projects at the base are restored in their copy as the projects were restored before the prediction, with the same SDK, since the copy has the global.json files of now.
+        if (baseSources != null)
+        {
+            var restoreDirectory = baseSources.Tree.GetNearestDirectory(baseSources.RelativeDirectory);
+            var restoreResult = await BaseRestore.RestoreAsync(sdk, restoreDirectory, baseSources.ComparedPackages.Select(x => x.Source).ToList(), baseSources.Description, cancellationToken).ConfigureAwait(false);
+            if (!restoreResult.TryGet(out _, out var restoreError))
+            {
+                return R.Error(restoreError);
+            }
+        }
+
+        var intermediateRoot = Path.Combine(Path.GetTempPath(), "Sundew.ChangeAnalysis.Versioning", Guid.NewGuid().ToString("N"));
+        if (!(await BuildHostProcess.StartAsync(sdk, projectsDirectory, cancellationToken).ConfigureAwait(false)).TryGet(out var host, out var hostError))
+        {
+            return R.Error(hostError.Message);
+        }
+
+        try
+        {
+            await using (host.ConfigureAwait(false))
+            {
+                var globalProperties = new Dictionary<string, string>
+                {
+                    // The compiler arguments of a Release build, without compiling, building the referenced projects or writing to the repository, also after a build, after which the compile is up to date.
+                    ["Configuration"] = "Release",
+                    ["DesignTimeBuild"] = "true",
+                    ["SkipCompilerExecution"] = "true",
+                    ["ProvideCommandLineArgs"] = "true",
+                    ["BuildProjectReferences"] = "false",
+                    ["NonExistentFile"] = @"__NonExistentSubDir__\__NonExistentFile__",
+                    ["CustomBeforeMicrosoftCommonTargets"] = Path.Combine(BuildHostProcess.HostDirectory, "Sva.DesignTime.targets"),
+                    ["SvaIntermediateRoot"] = intermediateRoot,
+                }.ToImmutableSortedDictionary(StringComparer.Ordinal);
+                var runner = new BuildHostDesignTimeBuildRunner(host);
+                if (!(await CompileAsync(runner, globalProperties, comparedPackages, keepsXamlTypeHelper, $"Restore the projects before the prediction, such as with 'dotnet restore {projectsPath}'.", cancellationToken).ConfigureAwait(false)).TryGet(out var unitApis, out var compileError))
+                {
+                    return R.Error(compileError);
+                }
+
+                // The projects at the base are compiled in the same way, from their copy, which has what their restore wrote.
+                ValueArray<Package>? basePackages = null;
+                if (baseSources != null)
+                {
+                    if (!(await CompileAsync(runner, globalProperties, baseSources.ComparedPackages, keepsXamlTypeHelper, $"The projects at {baseSources.Description} were restored in their copy for --base sources.", cancellationToken).ConfigureAwait(false)).TryGet(out var baseUnitApis, out var baseCompileError))
+                    {
+                        return R.Error(baseCompileError);
+                    }
+
+                    basePackages = PredictedApi.Attach(baseSources.Packages, baseUnitApis);
+                }
+
+                var ready = host.Ready!;
+                return R.Success((PredictedApi.Attach(packages, unitApis), basePackages, new PredictionSdk(ready.SdkVersion, ready.MSBuildVersion, sdk.CompilerProductVersion)));
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (Directory.Exists(intermediateRoot))
+                {
+                    Directory.Delete(intermediateRoot, true);
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // What the design-time builds wrote is in the temporary folder, which is cleaned up by the system as well.
+            }
+        }
+    }
+
+    private static async Task<R<ValueArray<UnitApi>, string>> CompileAsync(
+        BuildHostDesignTimeBuildRunner runner,
+        ImmutableSortedDictionary<string, string> globalProperties,
+        IReadOnlyList<Package> comparedPackages,
+        Func<DesignTimeUnit, bool> keepsXamlTypeHelper,
+        string restoreAdvice,
+        CancellationToken cancellationToken)
+    {
+        // The projects of the packages, and those that they reference, also as analyzers, which are compiled with them.
+        var apiProjects = comparedPackages.Select(x => x.Source).Distinct(PathComparer).ToList();
+        var built = new Dictionary<string, DesignTimeProject>(PathComparer);
+        var next = apiProjects;
+        while (next.Count > 0)
+        {
+            var results = await Task.WhenAll(next.Select(x => runner.RunAsync(new DesignTimeBuildRequest(x, globalProperties), cancellationToken))).ConfigureAwait(false);
+            foreach (var result in results)
+            {
+                if (!result.TryGet(out var project, out var error))
+                {
+                    return R.Error(error is ProjectError.NotRestored ? $"{error.Message} {restoreAdvice}" : error.Message);
+                }
+
+                if (!RestoreCheck.Check(project).TryGet(out _, out var restoreError))
+                {
+                    return R.Error($"{restoreError.Message} {restoreAdvice}");
+                }
+
+                built[project.ProjectFilePath] = project;
+            }
+
+            next = built.Values.SelectMany(x => x.Units).SelectMany(x => x.ProjectReferences).Where(x => !built.ContainsKey(x) && File.Exists(x)).Distinct(PathComparer).ToList();
+        }
+
+        var units = built.Values.SelectMany(x => x.Units).ToList();
+        var apiUnits = apiProjects.SelectMany(x => built[x].Units).ToList();
+        return R.Success(await DesignTimeCompiler.CompileAsync(units, apiUnits, keepsXamlTypeHelper, cancellationToken).ConfigureAwait(false));
+    }
+
+    private static string GetRelativeDirectory(string rootDirectory, string projectsPath)
+    {
+        // The directory of the projects relative to the root of the repository: the folder itself, or the one that the solution or the project file is in.
+        var fullPath = Path.GetFullPath(projectsPath);
+        return Path.GetRelativePath(rootDirectory, Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath) ?? fullPath);
+    }
+
+    private static Func<DesignTimeUnit, bool> GetKeepsXamlTypeHelper(IReadOnlyList<Package> comparedPackages, IReadOnlyList<Package> releasePackages)
+    {
+        // Whether a build has the type helper of WPF only a build tells, so the assembly of a framework has it when the release has it, which a change of the XAML seldom changes.
+        // The framework of the release has the version of its platform, such as net10.0-windows7.0, which the project need not name.
+        var releases = releasePackages.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
+        return unit =>
+        {
+            var framework = NuGetFramework.Parse(unit.TargetFramework);
+            bool IsFramework(NuGetFramework releaseFramework) => releaseFramework.Framework == framework.Framework && releaseFramework.Version == framework.Version && string.Equals(releaseFramework.Platform, framework.Platform, StringComparison.OrdinalIgnoreCase);
+            return comparedPackages.Where(x => PathComparer.Equals(x.Source, unit.ProjectFilePath)).Any(package =>
+                releases.TryGetValue(package.Id, out var release)
+                && release.Frameworks.FirstOrDefault(x => IsFramework(x.Framework))?.Assemblies.FirstOrDefault(x => string.Equals(x.Name, unit.AssemblyName, StringComparison.OrdinalIgnoreCase)) is { } assembly
+                && XamlTypeHelper.IsIn(assembly.Image));
+        };
+    }
+
+    private static void WriteGlobalJsonWarnings(string projectsDirectory, IEnumerable<string> projectFilePaths)
+    {
+        // One SDK builds all projects, the one that the directory of the projects chooses. A global.json between it and a project that chooses another one is not followed.
+        var sdkVersion = GetSdkVersion(projectsDirectory);
+        var checkedDirectories = new HashSet<string>(PathComparer);
+        foreach (var projectFilePath in projectFilePaths)
+        {
+            for (var directory = Path.GetDirectoryName(projectFilePath); directory != null && directory.Length > projectsDirectory.Length && checkedDirectories.Add(directory); directory = Path.GetDirectoryName(directory))
+            {
+                var globalJson = Path.Combine(directory, "global.json");
+                if (File.Exists(globalJson) && GetSdkVersion(directory) is { } version && version != sdkVersion)
+                {
+                    Diagnostics.WriteWarning(WarningCode, $"{globalJson} chooses the SDK {version}, and the projects are built with the one that {projectsDirectory} chooses, {sdkVersion ?? "the newest"}.");
+                }
+            }
+        }
+    }
+
+    private static string? GetSdkVersion(string directory)
+    {
+        for (var current = directory; current != null; current = Path.GetDirectoryName(current))
+        {
+            var path = Path.Combine(current, "global.json");
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            try
+            {
+                using var document = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path), new System.Text.Json.JsonDocumentOptions { CommentHandling = System.Text.Json.JsonCommentHandling.Skip, AllowTrailingCommas = true });
+                return document.RootElement.TryGetProperty("sdk", out var sdk) && sdk.TryGetProperty("version", out var version) ? version.GetString() : null;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                return null;
+            }
+        }
+
+        return null;
     }
 
     private static R<(IChangeSource ChangeSource, string RootDirectory, string Scheme), string> CreateChangeSource(ToolArguments arguments)
@@ -366,7 +611,7 @@ internal static class Program
         return R.Success((changeSource, rootDirectory, scheme));
     }
 
-    private static async Task<R<ProjectSides, string>> EvaluateProjectsAsync(string projectsPath, string? rootDirectory, ITreeSource? treeSource, ChangeBase? changeBase, NuGetVersion? baseVersion, CancellationToken cancellationToken)
+    private static async Task<R<ProjectSides, string>> EvaluateProjectsAsync(string projectsPath, string? rootDirectory, ITreeSource? treeSource, ChangeBase? changeBase, NuGetVersion? baseVersion, bool keepsBase, CancellationToken cancellationToken)
     {
         var fullPath = Path.GetFullPath(projectsPath);
         var relativePath = rootDirectory == null ? null : Path.GetRelativePath(rootDirectory, fullPath);
@@ -409,7 +654,9 @@ internal static class Program
             return R.Error(treeError);
         }
 
-        using (tree)
+        // The copy is deleted once the projects at the base are evaluated, unless they are compiled as well, by the caller, which deletes it then.
+        var isTreeKept = false;
+        try
         {
             ValueArray<string> baseProjectFiles;
             if (tree.Map(relativePath, description) is not { } basePath)
@@ -437,7 +684,15 @@ internal static class Program
 
             // The files that the packages of the base pack are read before the copy is deleted.
             var basePackages = ProjectPackages.Create(baseProjects, x => baseVersion ?? headVersions.GetValueOrDefault(x.PackageId) ?? x.Version ?? defaultVersion);
-            return R.Success(new ProjectSides(head, baseProjects, tree.Directory, headPackages, basePackages, notes));
+            isTreeKept = keepsBase;
+            return R.Success(new ProjectSides(head, baseProjects, tree.Directory, headPackages, basePackages, notes) { Tree = keepsBase ? tree : null });
+        }
+        finally
+        {
+            if (!isTreeKept)
+            {
+                tree.Dispose();
+            }
         }
     }
 
@@ -484,10 +739,10 @@ internal static class Program
         }
     }
 
-    private static IReadOnlyList<string> GetChangedDeclarations(Package package, PackageSourceChanges? sourceChanges)
+    private static IReadOnlyList<string> GetChangedDeclarations(PackageComparison comparison, PackageSourceChanges? sourceChanges)
     {
-        // The declarations whose changes the sources tell, which the API of a package that was made from its project may have changed.
-        return !package.IsFromProject || sourceChanges == null
+        // The declarations whose changes the sources tell, which the API of a package that was made from its project, and whose API was not compared, may have changed.
+        return comparison.IsApiCompared || !comparison.Package.IsFromProject || sourceChanges == null
             ? []
             : sourceChanges.Changes.Where(x => x.DeclarationChange is { } change && change.Declaration.Kind != DeclarationKind.UsingDirectives).Select(x => x.Subject).Distinct(StringComparer.Ordinal).ToList();
     }
@@ -501,16 +756,20 @@ internal static class Program
 
     private static int Finish(ToolArguments arguments, IReadOnlyList<Package> packages, IReadOnlyList<Package> baseline, IPackageSource[] sources, SourceContext? sourceContext, Func<Package, bool> isAdded, ProjectContext? projectContext, CancellationToken cancellationToken)
     {
+        return Finish(arguments, packages, baseline, sources, sourceContext, isAdded, projectContext, [], cancellationToken);
+    }
+
+    private static int Finish(ToolArguments arguments, IReadOnlyList<Package> packages, IReadOnlyList<Package> baseline, IPackageSource[] sources, SourceContext? sourceContext, Func<Package, bool> isAdded, ProjectContext? projectContext, IReadOnlyList<Package> apiBaseline, CancellationToken cancellationToken)
+    {
+        // The public API of a package that was compiled from its projects is compared with the package of the release, whose dependencies are the other packages of the release.
+        var apiBases = apiBaseline.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
         var options = new PackageComparisonOptions
         {
-            BaseDependencySources = [new PackageSet(baseline), .. sources],
+            BaseDependencySources = [.. apiBaseline.Count > 0 ? new[] { new PackageSet(apiBaseline) } : [], new PackageSet(baseline), .. sources],
             DependencySources = [new PackageSet(packages), .. sources],
 
             // The packages that are compared together share their version.
             SharedVersionPackageIds = packages.Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase),
-
-            // The packages of a prediction were made from their projects, which have no assemblies.
-            ComparesApi = projectContext?.IsPrediction != true,
         };
 
         // A package of the baseline that was removed is told as removed.
@@ -519,7 +778,7 @@ internal static class Program
             arguments,
             packages,
             package => baseline.FirstOrDefault(x => string.Equals(x.Id, package.Id, StringComparison.OrdinalIgnoreCase)) is { } basePackage
-                ? PackageComparer.Compare(basePackage, package, options with { ToolAssembliesWithComparedSources = GetToolAssembliesWithComparedSources(package, sourceContext) }, cancellationToken)
+                ? PackageComparer.Compare(basePackage, package, options with { ToolAssembliesWithComparedSources = GetToolAssembliesWithComparedSources(package, sourceContext), ApiBase = apiBases.GetValueOrDefault(package.Id) }, cancellationToken)
                 : null,
             notFound,
             sourceContext,
@@ -552,7 +811,7 @@ internal static class Program
                 comparison = SourceComparer.Combine(comparison, sourceChanges);
             }
 
-            results.Add(new PackageResult(comparison, comparison.GetRequiredLevel(arguments.VersionsBelowOne)) { ChangedDeclarations = GetChangedDeclarations(package, sourceChanges) });
+            results.Add(new PackageResult(comparison, comparison.GetRequiredLevel(arguments.VersionsBelowOne)) { ChangedDeclarations = GetChangedDeclarations(comparison, sourceChanges) });
         }
 
         var repositoryLevel = RepositoryLevel.Get(results, withoutBaseline.Where(isAdded).ToList(), projectContext?.Removed ?? [], arguments.VersionsBelowOne, projectContext?.IsPrediction == true ? projectContext.DeclaredLevel : ChangeLevel.None);
@@ -562,7 +821,7 @@ internal static class Program
         // The bump is written before the result file, which can fail.
         if (repositoryLevel != null)
         {
-            Console.Out.WriteLine(Format(repositoryLevel.Bump));
+            bumpOutput.WriteLine(Format(repositoryLevel.Bump));
         }
 
         if (arguments.ResultFilePath != null)
@@ -580,7 +839,53 @@ internal static class Program
             }
         }
 
+        // A bump above the maximum, such as a minor bump of a hotfix, fails the run after everything else was written, so that the findings and the result tell why.
+        if (repositoryLevel != null && !arguments.IsBumpAllowed(repositoryLevel.Bump) && arguments.MaxBump is { } maxBump)
+        {
+            var allowed = maxBump == ChangeLevel.None ? "allows no bump" : $"allows at most {DescribeBump(maxBump)}";
+            var raisers = GetRaisers(results, repositoryLevel, projectContext, maxBump, arguments.VersionsBelowOne);
+            var shown = string.Join("; ", raisers.Take(MaximumFilesInMessage));
+            var more = raisers.Count > MaximumFilesInMessage ? $"; and {raisers.Count - MaximumFilesInMessage} more" : string.Empty;
+            Diagnostics.WriteError(MaxBumpErrorCode, $"The changes need {DescribeBump(repositoryLevel.Bump)}, and --max-bump {Format(maxBump)} {allowed}: {shown}{more}.");
+            return AboveMaxBump;
+        }
+
         return Succeeded;
+    }
+
+    private static List<string> GetRaisers(List<PackageResult> results, RepositoryLevel repositoryLevel, ProjectContext? projectContext, ChangeLevel maxBump, VersionsBelowOne versionsBelowOne)
+    {
+        // What needs more than the maximum: the findings of each package with the bump that they need for its version, an added or a removed package, and a version that a project declares.
+        var raisers = new List<string>();
+        foreach (var result in results.Where(x => x.RequiredLevel > maxBump))
+        {
+            var package = result.Comparison.Package;
+            foreach (var finding in result.Comparison.Findings.Where(x => VersionLevels.GetRequiredLevel(x.Level, package.Version, versionsBelowOne) > maxBump))
+            {
+                var location = finding.Location == null ? string.Empty : $" at {finding.Location}{(finding.Location.IsBeforeChange ? " before the change" : string.Empty)}";
+                raisers.Add($"{finding.Rule.Id} {package.Id}{location}: {finding.Message.TrimEnd('.')}");
+            }
+        }
+
+        foreach (var package in repositoryLevel.Added.Where(x => VersionLevels.GetRequiredLevel(VersioningRules.PackageAdded.Level, x.Version, versionsBelowOne) > maxBump))
+        {
+            raisers.Add($"{VersioningRules.PackageAdded.Id} {package.Id}: it was added to packages that were released before");
+        }
+
+        foreach (var package in repositoryLevel.Removed.Where(x => VersionLevels.GetRequiredLevel(VersioningRules.PackageRemoved.Level, x.Version, versionsBelowOne) > maxBump))
+        {
+            raisers.Add($"{VersioningRules.PackageRemoved.Id} {package.Id}: it is not packed anymore");
+        }
+
+        if (projectContext?.IsPrediction == true)
+        {
+            foreach (var (id, baseVersion, version, level) in projectContext.Declared.Where(x => x.Level > maxBump))
+            {
+                raisers.Add($"{id} declares the version {version.ToNormalizedString()}, {DescribeBump(level)} from {baseVersion.ToNormalizedString()}");
+            }
+        }
+
+        return raisers;
     }
 
     private static void Report(List<PackageResult> results, List<Package> withoutBaseline, List<Package> notFound, SourceContext? sourceContext, RepositoryLevel? repositoryLevel, ProjectContext? projectContext)
@@ -594,7 +899,10 @@ internal static class Program
         {
             var comparison = result.Comparison;
             var belowOne = result.RequiredLevel != comparison.Level ? $", which need {DescribeBump(result.RequiredLevel)} below 1.0" : string.Empty;
-            var against = comparison.Package.IsFromProject ? $"its project at {Describe(sourceContext?.Base)}" : comparison.IsSourceBase ? $"the sources of {Describe(sourceContext?.Base)}" : comparison.BasePackage.Version.ToNormalizedString();
+            var apiAgainst = comparison.ApiBasePackage is { } apiBasePackage
+                ? $" and its public API against {apiBasePackage}"
+                : projectContext?.ComparesApiWithSources == true && comparison.IsApiCompared && comparison.Package.Frameworks.Count > 0 ? " and its public API against the one compiled from it" : string.Empty;
+            var against = comparison.Package.IsFromProject ? $"its project at {Describe(sourceContext?.Base)}{apiAgainst}" : comparison.IsSourceBase ? $"the sources of {Describe(sourceContext?.Base)}" : comparison.BasePackage.Version.ToNormalizedString();
             Console.Error.WriteLine($"{Describe(comparison.Package)} against {against}: {DescribeLevel(comparison.Level)}{belowOne}.");
             foreach (var finding in comparison.Findings)
             {
@@ -603,12 +911,11 @@ internal static class Program
                 Console.Error.WriteLine($"  {finding.Rule.Id} {Format(finding.Level)}: {finding.Message}{(where.Length > 0 ? $" ({string.Join(", ", where)})" : string.Empty)}{location}");
             }
 
-            // The public API of a package that was made from its project is not compared, which the packages of the build are for.
-            if (comparison.Package.IsFromProject)
+            // The public API of a package that was made from its project and could not be compiled is not compared.
+            if (comparison.Package.IsFromProject && !comparison.IsApiCompared && comparison.Package.Frameworks.Count > 0)
             {
-                Console.Error.WriteLine(result.ChangedDeclarations.Count == 0
-                    ? "  The public API was not compared: sva --packages compares it after the build."
-                    : $"  The public API was not compared: sva --packages compares it after the build, which tells whether these changed declarations changed it: {ListFiles(result.ChangedDeclarations)}.");
+                var reason = comparison.ApiNote == null ? "The public API was not compared." : $"The public API was not compared: {comparison.ApiNote}.";
+                Console.Error.WriteLine(result.ChangedDeclarations.Count == 0 ? $"  {reason}" : $"  {reason} These changed declarations may change it: {ListFiles(result.ChangedDeclarations)}.");
             }
 
             foreach (var note in comparison.Notes)
@@ -622,9 +929,12 @@ internal static class Program
                 Diagnostics.WriteWarning(WarningCode, $"{comparison.Package} has more than its API, which is not compared, so its level is your call for {string.Join(" and ", otherContracts)}.");
             }
 
-            if (sourceContext?.Base is { } changeBase && comparison.BasePackage.RepositoryCommit is { Length: > 0 } baseCommit && !changeBase.Id.StartsWith(baseCommit, StringComparison.OrdinalIgnoreCase) && !baseCommit.StartsWith(changeBase.Id, StringComparison.OrdinalIgnoreCase))
+            foreach (var basePackage in new[] { comparison.BasePackage, comparison.ApiBasePackage }.OfType<Package>())
             {
-                Diagnostics.WriteWarning(WarningCode, $"{comparison.BasePackage} was built from the commit {Shorten(baseCommit)}, and the changes of the sources are those since {Describe(changeBase)}, so a change between the two is not seen in the sources.");
+                if (sourceContext?.Base is { } changeBase && basePackage.RepositoryCommit is { Length: > 0 } baseCommit && !changeBase.Id.StartsWith(baseCommit, StringComparison.OrdinalIgnoreCase) && !baseCommit.StartsWith(changeBase.Id, StringComparison.OrdinalIgnoreCase))
+                {
+                    Diagnostics.WriteWarning(WarningCode, $"{basePackage} was built from the commit {Shorten(baseCommit)}, and the changes of the sources are those since {Describe(changeBase)}, so a change between the two is not seen in the sources.");
+                }
             }
         }
 
@@ -692,15 +1002,13 @@ internal static class Program
             Console.Error.WriteLine(repositoryLevel.IsRaisedByDeclaredLevel
                 ? $"Versioning: the changes are {Format(repositoryLevel.Level)}, from {from}, and the version that the projects declare raises the bump to {DescribeBump(repositoryLevel.Bump)}."
                 : $"Versioning: the changes are {Format(repositoryLevel.Level)} and need {DescribeBump(repositoryLevel.Bump)}, from {from}.");
-            if (projectContext?.IsPrediction == true && repositoryLevel.GetNextVersion(projectContext.BaseVersion) is { } nextVersion)
-            {
-                Console.Error.WriteLine($"The next version is {nextVersion.ToNormalizedString()}.");
-            }
         }
 
-        if (projectContext?.IsPrediction == true)
+        // A package whose public API was not compared may have changed it with a changed declaration, which is taken to leave it as it is.
+        var withoutApi = results.Where(x => x.Comparison.Package.IsFromProject && !x.Comparison.IsApiCompared && x.Comparison.Package.Frameworks.Count > 0).Select(x => x.Comparison.Package.Id).ToList();
+        if (projectContext?.IsPrediction == true && withoutApi.Count > 0)
         {
-            Diagnostics.WriteWarning(WarningCode, "The bump is predicted from the projects before the build, without the public API, which takes the assemblies: a changed declaration is taken to leave the API as it is. Compare the packages of the build with sva --packages to verify it before the release.");
+            Diagnostics.WriteWarning(WarningCode, $"The bump is predicted from the projects before the build, and the public API of {ListFiles(withoutApi)} was not compared: a changed declaration is taken to leave the API as it is.");
         }
     }
 
@@ -736,7 +1044,7 @@ internal static class Program
     private static List<string> GetSettingsDirectories(PackageSourceChanges? sourceChanges, string repositoryDirectory)
     {
         var projectFilePaths = sourceChanges?.ProjectFilePaths ?? ValueArray<string>.Empty;
-        return projectFilePaths.Count == 0 ? [repositoryDirectory] : projectFilePaths.Select(GetSettingsDirectory).Distinct(PathComparer).ToList();
+        return projectFilePaths.Count == 0 ? [repositoryDirectory] : projectFilePaths.Select(ReleaseBaseline.GetSettingsDirectory).Distinct(PathComparer).ToList();
     }
 
     private static bool IsProjectAddedSinceBase(string packageId, string rootDirectory, ChangeSet changeSet)
@@ -745,28 +1053,6 @@ internal static class Program
         var physicalPath = new PhysicalPath();
         return BuildOutputReader.FindProjectFile(rootDirectory, packageId) is { } projectFilePath
             && changeSet.FileChanges.Any(x => x is AddedFile && PathComparer.Equals(physicalPath.GetFile(x.Path), physicalPath.GetFile(projectFilePath)));
-    }
-
-    private static string GetSettingsDirectory(string projectFilePath)
-    {
-        // A restore of a project reads the NuGet.Config files of its directory and of those above it, so projects whose nearest one is the same use the same sources.
-        var projectDirectory = Path.GetDirectoryName(projectFilePath)!;
-        for (var directory = projectDirectory; directory != null; directory = Path.GetDirectoryName(directory))
-        {
-            try
-            {
-                if (Directory.Exists(directory) && Directory.EnumerateFiles(directory).Any(x => string.Equals(Path.GetFileName(x), NuGetConfigFileName, StringComparison.OrdinalIgnoreCase)))
-                {
-                    return directory;
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                // A directory that cannot be read is passed over, as a restore would.
-            }
-        }
-
-        return projectDirectory;
     }
 
     private static NuGetVersion? GetVersion(ValueArray<ChangeBase> bases)
@@ -804,12 +1090,6 @@ internal static class Program
         }
 
         return end + 1 < text.Length && text[end] == '.' && char.IsAsciiDigit(text[end + 1]);
-    }
-
-    private static string DescribeSources(IEnumerable<NuGetFeeds> feeds)
-    {
-        var sources = feeds.SelectMany(x => x.SourceNames).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        return sources.Count == 0 ? "it has none" : string.Join(", ", sources);
     }
 
     private static string Describe(Package package)
@@ -873,9 +1153,25 @@ internal static class Program
     /// </summary>
     /// <param name="Head">The projects as they are, with those they reference.</param>
     /// <param name="Base">The projects at the base, with those they reference, or <c>null</c> when there is no base.</param>
-    /// <param name="BaseDirectory">The directory of the copy of the base, which is deleted by now, or <c>null</c> when there is no base.</param>
+    /// <param name="BaseDirectory">The directory of the copy of the base, which is deleted by now unless <see cref="Tree"/> keeps it, or <c>null</c> when there is no base.</param>
     /// <param name="HeadPackages">The packages of the projects as they are.</param>
     /// <param name="BasePackages">The packages of the projects at the base, or <c>null</c> when there is no base.</param>
     /// <param name="Notes">What differs between the evaluations besides the changes, such as the global.json files that the base is evaluated with.</param>
-    private sealed record ProjectSides(IReadOnlyList<EvaluatedProject> Head, IReadOnlyList<EvaluatedProject>? Base, string? BaseDirectory, ValueArray<Package> HeadPackages, ValueArray<Package>? BasePackages, IReadOnlyList<string> Notes);
+    private sealed record ProjectSides(IReadOnlyList<EvaluatedProject> Head, IReadOnlyList<EvaluatedProject>? Base, string? BaseDirectory, ValueArray<Package> HeadPackages, ValueArray<Package>? BasePackages, IReadOnlyList<string> Notes)
+    {
+        /// <summary>
+        /// Gets the copy of the base, when it was kept for compiling the projects at the base, which the caller deletes; otherwise <c>null</c>.
+        /// </summary>
+        public BaseTree? Tree { get; init; }
+    }
+
+    /// <summary>
+    /// The projects at the base whose public API is compiled to compare that of the projects with, see <c>--base sources</c>.
+    /// </summary>
+    /// <param name="Tree">The copy of the base, which the projects are restored and compiled in.</param>
+    /// <param name="Description">How the base is described in a message.</param>
+    /// <param name="RelativeDirectory">The directory of the projects relative to the root of the repository, where the copy is restored, so that it reads the NuGet.Config files that a restore of the projects reads.</param>
+    /// <param name="Packages">The packages of the projects at the base.</param>
+    /// <param name="ComparedPackages">Those whose public API is compared.</param>
+    private sealed record BaseSources(BaseTree Tree, string Description, string RelativeDirectory, ValueArray<Package> Packages, IReadOnlyList<Package> ComparedPackages);
 }

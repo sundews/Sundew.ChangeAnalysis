@@ -47,6 +47,10 @@ internal static class ResultWriter
             writer.WriteNull("bump");
         }
 
+        // The maximum that --max-bump gives, and whether the bump is at most that, which it is without a maximum and without a bump, so that a script need not compare the two.
+        writer.WriteString("maxBump", arguments.MaxBump is { } maxBump ? Format(maxBump) : null);
+        writer.WriteBoolean("bumpAllowed", repositoryLevel == null || arguments.IsBumpAllowed(repositoryLevel.Bump));
+
         writer.WriteString("versionsBelowOne", Format(arguments.VersionsBelowOne));
         if (projectContext != null)
         {
@@ -62,7 +66,15 @@ internal static class ResultWriter
                 writer.WriteNull("declaredLevel");
             }
 
-            writer.WriteString("nextVersion", repositoryLevel?.GetNextVersion(projectContext.BaseVersion)?.ToNormalizedString());
+            if (projectContext.Sdk is { } sdk)
+            {
+                // The SDK whose MSBuild gave the compiler arguments of the projects that were compiled.
+                writer.WriteStartObject("sdk");
+                writer.WriteString("version", sdk.Version);
+                writer.WriteString("msbuild", sdk.MSBuildVersion);
+                writer.WriteString("compiler", sdk.CompilerVersion);
+                writer.WriteEndObject();
+            }
         }
 
         if (sourceContext != null)
@@ -76,7 +88,7 @@ internal static class ResultWriter
         writer.WriteStartArray("packages");
         foreach (var result in results)
         {
-            WritePackage(writer, result);
+            WritePackage(writer, result, projectContext);
         }
 
         writer.WriteEndArray();
@@ -109,7 +121,7 @@ internal static class ResultWriter
         writer.WriteEndObject();
     }
 
-    private static void WritePackage(Utf8JsonWriter writer, PackageResult result)
+    private static void WritePackage(Utf8JsonWriter writer, PackageResult result, ProjectContext? projectContext)
     {
         var comparison = result.Comparison;
         writer.WriteStartObject();
@@ -122,9 +134,12 @@ internal static class ResultWriter
         writer.WriteString("level", Format(comparison.Level));
         writer.WriteString("bump", Format(result.RequiredLevel));
 
-        // A package that was made from its project has no assemblies, so its public API was not compared, and the declarations that changed are what the build may tell more about.
-        writer.WriteBoolean("apiCompared", !comparison.Package.IsFromProject);
-        if (comparison.Package.IsFromProject)
+        // A package that was made from its project has its public API compared with the package of the release when it was compiled, or with its project at the base compiled as well,
+        // and otherwise the declarations that changed may have changed it.
+        writer.WriteBoolean("apiCompared", comparison.IsApiCompared);
+        writer.WriteString("apiBase", comparison.ApiBasePackage != null ? "package" : projectContext?.ComparesApiWithSources == true && comparison.IsApiCompared && comparison.Package.Frameworks.Count > 0 ? "sources" : null);
+        writer.WriteString("apiNote", comparison.ApiNote);
+        if (comparison.Package.IsFromProject && !comparison.IsApiCompared)
         {
             WriteStrings(writer, "changedDeclarations", result.ChangedDeclarations);
         }

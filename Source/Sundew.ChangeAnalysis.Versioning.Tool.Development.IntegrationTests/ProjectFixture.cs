@@ -18,13 +18,14 @@ using Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 
 /// <summary>
 /// Tests the prediction of sva from the projects of a git repository, which MSBuild evaluates as they are and as they were at the tag of the release, before anything is built.
+/// The projects are restored first, as a pipeline restores them before the prediction, and the packages of the release are packed from the tag into a feed of the repository.
 /// </summary>
+[ParallelLimiter<DotnetParallelLimit>]
 public class ProjectFixture
 {
-    private const string LibraryProjectPath = "src/Shop/Shop.csproj";
-    private const string OrderPath = "src/Shop/Order.cs";
-    private const string Order = "namespace Shop;\n\npublic class Order\n{\n    public int Count() => 1;\n}\n";
-    private const string PredictionWarning = "warning SVA1003: The bump is predicted from the projects before the build";
+    private const string LibraryProjectPath = Release.LibraryProjectPath;
+    private const string OrderPath = Release.OrderPath;
+    private const string Order = Release.Order;
 
     [Test]
     public async Task Run_When_OnlyATestProjectChanged_Then_BumpShouldBeNone()
@@ -37,7 +38,7 @@ public class ProjectFixture
 
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("none" + Environment.NewLine);
-        result.Error.Should().Contain("Shop against its project at v.1.0.0").And.Contain(PredictionWarning).And.NotContain("Shop.Tests against");
+        result.Error.Should().Contain("Shop against its project at v.1.0.0").And.Contain("and its public API against Shop 1.0.0").And.NotContain("Shop.Tests against").And.NotContain("SVA1003");
     }
 
     [Test]
@@ -57,7 +58,7 @@ public class ProjectFixture
     }
 
     [Test]
-    public async Task Run_When_ABodyChanged_Then_BumpShouldBePatchWithTheApiNotCompared()
+    public async Task Run_When_ABodyChanged_Then_BumpShouldBePatchWithTheApiCompared()
     {
         using var release = new Release();
         release.Repository.Write(OrderPath, Order.Replace("=> 1;", "=> 2;"));
@@ -66,17 +67,19 @@ public class ProjectFixture
 
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("patch" + Environment.NewLine);
-        result.Error.Should().Contain("  PA01 patch: The method 'Shop.Order.Count' changed, and the public API is not compared before the build: sva --packages compares it after the build. (Shop.dll, net10.0) at src/Shop/Order.cs(5)")
-            .And.Contain("  The public API was not compared: sva --packages compares it after the build, which tells whether these changed declarations changed it: Shop.Order.Count.")
-            .And.Contain("The next version is 1.0.1.");
+        result.Error.Should().Contain("  PA01 patch: The method 'Shop.Order.Count' changed, and the public API shows no difference for it. (Shop.dll, net10.0) at src/Shop/Order.cs(5)")
+            .And.NotContain("The next version")
+            .And.NotContain("The public API was not compared");
         using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
         resultFile.RootElement.GetProperty("prediction").GetBoolean().Should().BeTrue();
         resultFile.RootElement.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
-        resultFile.RootElement.GetProperty("nextVersion").GetString().Should().Be("1.0.1");
+        resultFile.RootElement.TryGetProperty("nextVersion", out _).Should().BeFalse();
         var package = resultFile.RootElement.GetProperty("packages")[0];
         package.GetProperty("base").GetString().Should().Be("project");
-        package.GetProperty("apiCompared").GetBoolean().Should().BeFalse();
-        package.GetProperty("changedDeclarations").EnumerateArray().Select(x => x.GetString()).Should().Equal("Shop.Order.Count");
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("apiBase").GetString().Should().Be("package");
+        package.TryGetProperty("changedDeclarations", out _).Should().BeFalse();
+        resultFile.RootElement.GetProperty("sdk").GetProperty("version").GetString().Should().NotBeNullOrEmpty();
     }
 
     [Test]
@@ -113,7 +116,7 @@ public class ProjectFixture
         var removed = resultFile.RootElement.GetProperty("removedPackages")[0];
         removed.GetProperty("id").GetString().Should().Be("Shop.Money");
         removed.GetProperty("rule").GetString().Should().Be("MA51");
-        resultFile.RootElement.GetProperty("nextVersion").GetString().Should().Be("2.0.0");
+        resultFile.RootElement.TryGetProperty("nextVersion", out _).Should().BeFalse();
     }
 
     [Test]
@@ -153,7 +156,7 @@ public class ProjectFixture
 
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("minor" + Environment.NewLine);
-        result.Error.Should().Contain("  MI02 minor: The dependency on Newtonsoft.Json was raised from 12.0.3 to 13.0.3, a new major version, and whether its types are in the public API is not known before the build");
+        result.Error.Should().Contain("  MI02 minor: The dependency on Newtonsoft.Json was raised from 12.0.3 to 13.0.3, a new major version, and its types are not in the public API. (net10.0)");
     }
 
     [Test]
@@ -174,6 +177,9 @@ public class ProjectFixture
     {
         using var release = new Release();
         release.Repository.Write(LibraryProjectPath, Release.Library(items: "<PackageReference Include=\"System.Text.Json\" Version=\"9.0.0\" />"));
+
+        // The restore downloads a package that is referenced directly, also one that it leaves out of the dependencies.
+        new SamplePackage("System.Text.Json", "9.0.0").WithAssembly("netstandard2.0", "namespace System.Text.Json { public static class JsonSerializer { } }").Write(release.FeedPath);
 
         var result = await release.RunAsync();
 
@@ -215,6 +221,43 @@ public class ProjectFixture
     }
 
     [Test]
+    public async Task Run_When_TheBumpOfAHotfixIsAboveTheMaximum_Then_ExitCodeShouldBeTwoWithWhatRaisedIt()
+    {
+        using var release = new Release();
+        release.Repository.Write("src/Shop/Customer.cs", "namespace Shop;\n\npublic class Customer { }\n");
+        release.Repository.Write(LibraryProjectPath, Release.Library(version: "2.0.0"));
+
+        // A hotfix can only be a patch, which a pipeline asks for with the maximum.
+        var result = await release.RunAsync("src", true, "--max-bump", "patch");
+
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain("  MI03 minor: The class 'Shop.Customer' was added. (Shop.dll, net10.0) at src/Shop/Customer.cs(3)")
+            .And.Contain("Sundew.ChangeAnalysis.Versioning : error SVA1002: The changes need a major bump, and --max-bump patch allows at most a patch bump: MI03 Shop at src/Shop/Customer.cs(3): The class 'Shop.Customer' was added; Shop declares the version 2.0.0, a major bump from 1.0.0.")
+            .And.NotContain("SVA1001");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("bump").GetString().Should().Be("major");
+        resultFile.RootElement.GetProperty("maxBump").GetString().Should().Be("patch");
+        resultFile.RootElement.GetProperty("bumpAllowed").GetBoolean().Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Run_When_TheBumpOfAHotfixIsAtTheMaximum_Then_TheRunShouldSucceed()
+    {
+        using var release = new Release();
+        release.Repository.Write(OrderPath, Order.Replace("=> 1;", "=> 2;"));
+
+        var result = await release.RunAsync("src", true, "--max-bump", "patch");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().NotContain("SVA1002");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("maxBump").GetString().Should().Be("patch");
+        resultFile.RootElement.GetProperty("bumpAllowed").GetBoolean().Should().BeTrue();
+    }
+
+    [Test]
     public async Task Run_When_TheProjectDeclaresNoVersionBelowOne_Then_TheDefaultVersionOfTheSdkShouldNotRaiseTheBump()
     {
         using var release = new Release(tagName: "v.0.3.0", version: null);
@@ -225,7 +268,7 @@ public class ProjectFixture
         // The SDK evaluates the version of a project that declares none as 1.0.0, on both sides, which is no bump that the project declares.
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("patch" + Environment.NewLine);
-        result.Error.Should().NotContain("declares the version").And.Contain("The next version is 0.3.1.");
+        result.Error.Should().NotContain("declares the version").And.NotContain("The next version");
     }
 
     [Test]
@@ -282,118 +325,5 @@ public class ProjectFixture
         result.ExitCode.Should().Be(1);
         result.Output.Should().BeEmpty();
         result.Error.Should().Contain("error SVA1001:").And.Contain("Shop.csproj");
-    }
-
-    /// <summary>
-    /// A repository with a packable library and a test project, whose release is tagged v.1.0.0. Nothing is built: the tool evaluates the projects.
-    /// </summary>
-    private sealed class Release : IDisposable
-    {
-        private readonly TemporaryDirectory directory = new();
-
-        public Release(bool withMoney = false, string targetFrameworks = "net10.0", string? centralPackages = null, bool packsReadme = false, bool tag = true, string tagName = "v.1.0.0", string? version = "1.0.0", string order = Order, string? solution = null)
-        {
-            this.Repository = new TemporaryRepository();
-            this.ResultFilePath = Path.Combine(this.directory.Path, "result.json");
-
-            // MSBuild looks for these files in the folders above the repository as well, which the root of the repository stops.
-            this.Repository.Write("Directory.Build.props", "<Project />\n");
-            this.Repository.Write("Directory.Build.targets", "<Project />\n");
-            if (centralPackages != null)
-            {
-                this.Repository.Write("Directory.Packages.props", CentralPackages(centralPackages));
-            }
-
-            var properties = packsReadme ? "<PackageReadmeFile>README.md</PackageReadmeFile>" : string.Empty;
-            var items = (centralPackages != null ? "<PackageReference Include=\"Newtonsoft.Json\" />" : string.Empty) + (packsReadme ? "<None Include=\"README.md\" Pack=\"true\" PackagePath=\"\\\" />" : string.Empty);
-            this.Repository.Write(LibraryProjectPath, Library(properties, items, targetFrameworks, version));
-            this.Repository.Write(OrderPath, order);
-            if (packsReadme)
-            {
-                this.Repository.Write("src/Shop/README.md", "# Shop\n\nOrders.\n");
-            }
-
-            if (withMoney)
-            {
-                this.Repository.Write("src/Shop.Money/Shop.Money.csproj", Library());
-                this.Repository.Write("src/Shop.Money/Amount.cs", "namespace Shop.Money;\n\npublic class Amount { }\n");
-            }
-
-            this.Repository.Write("tests/Shop.Tests/Shop.Tests.csproj", TestProject());
-            this.Repository.Write("tests/Shop.Tests/OrderTests.cs", "namespace Shop.Tests;\n\npublic class OrderTests { }\n");
-            if (solution != null)
-            {
-                var moneyProject = withMoney ? "Project(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Shop.Money\", \"src\\Shop.Money\\Shop.Money.csproj\", \"{22222222-2222-2222-2222-222222222222}\"\nEndProject\n" : string.Empty;
-                this.Repository.Write(solution, "Microsoft Visual Studio Solution File, Format Version 12.00\nProject(\"{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}\") = \"Shop\", \"src\\Shop\\Shop.csproj\", \"{11111111-1111-1111-1111-111111111111}\"\nEndProject\n" + moneyProject);
-            }
-
-            this.Repository.Commit("Release");
-            if (tag)
-            {
-                this.Repository.Git("tag", tagName);
-            }
-        }
-
-        public TemporaryRepository Repository { get; }
-
-        public string ResultFilePath { get; }
-
-        public static string Library(string properties = "", string items = "", string targetFrameworks = "net10.0", string? version = "1.0.0")
-        {
-            var targetFrameworkProperty = targetFrameworks.Contains(';') ? "TargetFrameworks" : "TargetFramework";
-            var versionProperty = version == null ? string.Empty : $"<Version>{version}</Version>";
-            return $"""
-                <Project Sdk="Microsoft.NET.Sdk">
-                  <PropertyGroup>
-                    <{targetFrameworkProperty}>{targetFrameworks}</{targetFrameworkProperty}>
-                    {versionProperty}
-                    {properties}
-                  </PropertyGroup>
-                  <ItemGroup>
-                    {items}
-                  </ItemGroup>
-                </Project>
-
-                """;
-        }
-
-        public static string TestProject()
-        {
-            // As a template makes it: Microsoft.NET.Test.Sdk makes it a test project, which is not packed, once it is restored.
-            return Library(items: "<PackageReference Include=\"Microsoft.NET.Test.Sdk\" Version=\"18.0.0\" /><ProjectReference Include=\"..\\..\\src\\Shop\\Shop.csproj\" />", version: null);
-        }
-
-        public static string CentralPackages(string items)
-        {
-            return $"""
-                <Project>
-                  <PropertyGroup>
-                    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
-                  </PropertyGroup>
-                  <ItemGroup>
-                    {items}
-                  </ItemGroup>
-                </Project>
-
-                """;
-        }
-
-        public Task<ToolResult> RunAsync(string projectsPath = "src", params string[] arguments)
-        {
-            // Changes are committed, so that what is compared is what a build of the commit would pack.
-            if (this.Repository.Git("status", "--porcelain").Trim().Length > 0)
-            {
-                this.Repository.Commit("Change");
-            }
-
-            File.Delete(this.ResultFilePath);
-            return ToolRunner.RunAsync(this.directory.Create("global"), ["--projects", this.Repository.GetPath(projectsPath), "--repository", this.Repository.Path, "--result", this.ResultFilePath, .. arguments]);
-        }
-
-        public void Dispose()
-        {
-            this.Repository.Dispose();
-            this.directory.Dispose();
-        }
     }
 }

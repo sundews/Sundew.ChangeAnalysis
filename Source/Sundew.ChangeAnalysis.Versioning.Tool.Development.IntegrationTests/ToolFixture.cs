@@ -178,10 +178,15 @@ public class ToolFixture
     [Arguments("--packages", "The option '--packages' has no value.")]
     [Arguments("--projects", "The option '--projects' has no value.")]
     [Arguments("--projects|a|--baseline|b", "The option '--baseline' cannot be given with '--projects' without '--packages': the projects are compared with the projects at the base of '--since'.")]
-    [Arguments("--projects|a|--base|sources", "The option '--base' cannot be given with '--projects' without '--packages': the projects are compared with the projects at the base of '--since'.")]
+    [Arguments("--projects|a|--baseline|b|--base|sources", "The option '--baseline' cannot be given with '--projects' without '--packages': the projects are compared with the projects at the base of '--since'.")]
+    [Arguments("--projects|a|--base|loose", "The value 'loose' of '--base' is neither release nor sources.")]
     [Arguments("--packages|a|--source|b", "The option '--source' is not known.")]
     [Arguments("--packages|a|--baseline|b|--below-one|loose", "The value 'loose' of '--below-one' is neither shifted nor strict.")]
     [Arguments("--packages|a|--baseline|b|--below-one|1", "The value '1' of '--below-one' is neither shifted nor strict.")]
+    [Arguments("--packages|a|--baseline|b|--max-bump|huge", "The value 'huge' of '--max-bump' is not a bump: none, patch, minor or major.")]
+    [Arguments("--packages|a|--baseline|b|--max-bump|1", "The value '1' of '--max-bump' is not a bump: none, patch, minor or major.")]
+    [Arguments("--packages|a|--baseline|b|--max-bump|patch,minor", "The value 'patch,minor' of '--max-bump' is not a bump: none, patch, minor or major.")]
+    [Arguments("--packages|a|--max-bump", "The option '--max-bump' has no value.")]
     public async Task Run_When_CommandLineIsWrong_Then_ExitCodeShouldBeOneWithTheUsage(string arguments, string expectedError)
     {
         using var directory = new TemporaryDirectory();
@@ -191,6 +196,161 @@ public class ToolFixture
         result.ExitCode.Should().Be(1);
         result.Output.Should().BeEmpty();
         result.Error.Should().StartWith($"Sundew.ChangeAnalysis.Versioning : error SVA1001: {expectedError}").And.Contain("Usage: sva --packages <path> [options]");
+    }
+
+    [Test]
+    [Arguments("sources")]
+    [Arguments("release")]
+    [Arguments("Sources")]
+    public async Task Run_When_BaseIsGivenWithProjectsWithoutPackages_Then_TheCommandLineShouldBeAccepted(string baseKind)
+    {
+        using var directory = new TemporaryDirectory();
+
+        // The command line is accepted, and the run fails later, since the folder is no repository.
+        var result = await ToolRunner.RunAsync(directory.Path, "--projects", directory.Path, "--repository", directory.Path, "--base", baseKind, "--since", "commit:abc", "--base-version", "1.0.0");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().Contain("error SVA1001:").And.NotContain("Usage: sva").And.NotContain("cannot be given");
+    }
+
+    [Test]
+    public async Task Run_When_TheBumpIsAboveTheMaximum_Then_ExitCodeShouldBeTwoWithTheFindingsThatRaisedIt()
+    {
+        using var directory = new TemporaryDirectory();
+        var resultPath = Path.Combine(directory.Path, "result.json");
+
+        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithoutCancel), "--max-bump", "minor", "--result", resultPath);
+
+        // The bump, the findings and the result are written as usual before the run fails.
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain("  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0)")
+            .And.Contain("Versioning: the changes are major and need a major bump, from 1 package compared with the baseline.")
+            .And.EndWith($"Sundew.ChangeAnalysis.Versioning : error SVA1002: The changes need a major bump, and --max-bump minor allows at most a minor bump: MA18 Shop: The method 'Shop.Order.Cancel()' was removed.{Environment.NewLine}")
+            .And.NotContain("SVA1001");
+        using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        document.RootElement.GetProperty("bump").GetString().Should().Be("major");
+        document.RootElement.GetProperty("maxBump").GetString().Should().Be("minor");
+        document.RootElement.GetProperty("bumpAllowed").GetBoolean().Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Run_When_TheMaximumIsNone_Then_APatchBumpShouldBeAboveIt()
+    {
+        using var directory = new TemporaryDirectory();
+        const string ToolPackageType = "<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>";
+
+        var result = await RunAsync(
+            directory,
+            new SamplePackage("Shop", "1.0.0").WithMetadata(ToolPackageType).WithFile("tools/net10.0/any/Shop.dll", "1"),
+            new SamplePackage("Shop", "1.0.1").WithMetadata(ToolPackageType).WithFile("tools/net10.0/any/Shop.dll", "2"),
+            "--max-bump",
+            "none");
+
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().Contain("error SVA1002: The changes need a patch bump, and --max-bump none allows no bump: PA07 Shop: The file 'tools/net10.0/any/Shop.dll' was changed.");
+    }
+
+    [Test]
+    [Arguments("1.0.0", "2.0.0", "major", "major")]
+    [Arguments("1.0.0", "2.0.0", "Major", "major")]
+    [Arguments("0.1.0", "0.2.0", "minor", "minor")]
+    [Arguments("0.1.0", "0.2.0", "major", "minor")]
+    public async Task Run_When_TheBumpIsAtOrBelowTheMaximum_Then_TheRunShouldSucceed(string baselineVersion, string version, string maxBump, string expectedBump)
+    {
+        using var directory = new TemporaryDirectory();
+        var resultPath = Path.Combine(directory.Path, "result.json");
+
+        // Below 1.0, the major change needs a minor bump, which is what the maximum is compared with.
+        var result = await RunAsync(directory, new SamplePackage("Shop", baselineVersion).WithAssembly("net10.0", Order), new SamplePackage("Shop", version).WithAssembly("net10.0", OrderWithoutCancel), "--max-bump", maxBump, "--result", resultPath);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(expectedBump + Environment.NewLine);
+        result.Error.Should().NotContain("error");
+        using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        document.RootElement.GetProperty("maxBump").GetString().Should().Be(maxBump.ToLowerInvariant());
+        document.RootElement.GetProperty("bumpAllowed").GetBoolean().Should().BeTrue();
+    }
+
+    [Test]
+    public async Task Run_When_APatchBumpIsBelowTheMaximum_Then_TheRunShouldSucceed()
+    {
+        using var directory = new TemporaryDirectory();
+        const string ToolPackageType = "<packageTypes><packageType name=\"DotnetTool\" /></packageTypes>";
+
+        var result = await RunAsync(
+            directory,
+            new SamplePackage("Shop", "1.0.0").WithMetadata(ToolPackageType).WithFile("tools/net10.0/any/Shop.dll", "1"),
+            new SamplePackage("Shop", "1.0.1").WithMetadata(ToolPackageType).WithFile("tools/net10.0/any/Shop.dll", "2"),
+            "--max-bump",
+            "minor");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine);
+        result.Error.Should().NotContain("SVA1002");
+    }
+
+    [Test]
+    public async Task Run_When_VersionIsBelowOneAndStrictWithAMaximum_Then_AMajorChangeShouldBeAboveAMinorMaximum()
+    {
+        using var directory = new TemporaryDirectory();
+
+        // Strict, the major change of 0.2.0 needs a major bump, and the findings that raised it are the ones whose strict bump is above the maximum.
+        var result = await RunAsync(directory, new SamplePackage("Shop", "0.1.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "0.2.0").WithAssembly("net10.0", OrderWithoutCancel), "--below-one", "strict", "--max-bump", "minor");
+
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().EndWith($"Sundew.ChangeAnalysis.Versioning : error SVA1002: The changes need a major bump, and --max-bump minor allows at most a minor bump: MA18 Shop: The method 'Shop.Order.Cancel()' was removed.{Environment.NewLine}");
+    }
+
+    [Test]
+    public async Task Run_When_MoreThanFiveFindingsAreAboveTheMaximum_Then_TheErrorShouldNameFiveAndCountTheRest()
+    {
+        using var directory = new TemporaryDirectory();
+        const string ManyMethods = "namespace Shop; public class Order { public void A() { } public void B() { } public void C() { } public void D() { } public void E() { } public void F() { } public void G() { } }";
+        const string NoMethods = "namespace Shop; public class Order { }";
+
+        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", ManyMethods), new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", NoMethods), "--max-bump", "patch");
+
+        result.ExitCode.Should().Be(2, result.Error);
+        var errorLine = result.Error.Split(Environment.NewLine).Single(x => x.Contains("error SVA1002:"));
+        errorLine.Should().StartWith("Sundew.ChangeAnalysis.Versioning : error SVA1002: The changes need a major bump, and --max-bump patch allows at most a patch bump: MA18 Shop: The method 'Shop.Order.")
+            .And.EndWith("; and 2 more.");
+        errorLine.Split("MA18 Shop: ").Length.Should().Be(6);
+    }
+
+    [Test]
+    [Arguments("")]
+    [Arguments(" ")]
+    [Arguments("\"\"")]
+    [Arguments("''")]
+    public async Task Run_When_TheMaximumIsBlank_Then_ThereShouldBeNoMaximum(string maxBump)
+    {
+        using var directory = new TemporaryDirectory();
+        var resultPath = Path.Combine(directory.Path, "result.json");
+
+        var result = await RunAsync(directory, new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), new SamplePackage("Shop", "2.0.0").WithAssembly("net10.0", OrderWithoutCancel), "--max-bump", maxBump, "--result", resultPath);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        document.RootElement.GetProperty("maxBump").ValueKind.Should().Be(JsonValueKind.Null);
+        document.RootElement.GetProperty("bumpAllowed").GetBoolean().Should().BeTrue();
+    }
+
+    [Test]
+    public async Task Run_When_NoPackageHasABaselineWithAMaximum_Then_TheRunShouldSucceed()
+    {
+        using var directory = new TemporaryDirectory();
+
+        // A first release needs no bump, which any maximum allows.
+        var result = await RunAsync(directory, new SamplePackage("Legacy", "1.0.0").WithAssembly("net10.0", Amount), new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), "--max-bump", "none");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().NotContain("SVA1002");
     }
 
     [Test]

@@ -21,7 +21,7 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <summary>
 /// Makes the packages that evaluated projects would be packed into, as far as a package can be known before a build: its frameworks without assemblies, its dependencies as NuGet would write them,
 /// the files that it packs, its metadata as its manifest would have it, and its source files with the preprocessor symbols of each framework in place of the debug information of a build.
-/// Such a package compares with another one made the same way like a package of a build does, except for the public API, which takes the assemblies, see <see cref="Package.IsFromProject"/>.
+/// Such a package compares with another one made the same way like a package of a build does, except for the public API, which takes the assemblies: <see cref="DesignTime.PredictedApi"/> gives it those that are compiled from its projects.
 /// </summary>
 public static class ProjectPackages
 {
@@ -111,6 +111,9 @@ public static class ProjectPackages
         {
             DebugInformation = GetDebugInformation(project, projects, hasDocumentationFile),
             IsFromProject = true,
+
+            // A package without assemblies that code compiles against, such as a .NET tool or one that only brings others, has the public API of its package from a build, which has none, without compiling.
+            Api = packageFrameworks.Count == 0 ? new PackageApi.Predicted() : new PackageApi.NotCompiled(),
         };
     }
 

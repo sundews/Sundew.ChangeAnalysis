@@ -10,7 +10,6 @@ namespace Sundew.ChangeAnalysis.Versioning.Tool;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using NuGet.Versioning;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 
 /// <summary>
@@ -67,24 +66,6 @@ internal sealed record RepositoryLevel(ChangeLevel Level, ChangeLevel Bump, IRea
 
         // A version that the projects declare is a floor of the bump, so that a hand-edited major version is what the release gets.
         return new RepositoryLevel(level, Max(bump, declaredLevel), added, removed) { DeclaredLevel = declaredLevel, IsRaisedByDeclaredLevel = declaredLevel > bump };
-    }
-
-    /// <summary>
-    /// Gets the version that the shared version of the packages becomes: the version of the base raised by the bump.
-    /// </summary>
-    /// <param name="baseVersion">The version of the base, or <c>null</c> when it is not known.</param>
-    /// <returns>The version, or <c>null</c> when the version of the base is not known or the changes need no bump.</returns>
-    public NuGetVersion? GetNextVersion(NuGetVersion? baseVersion)
-    {
-        return baseVersion == null
-            ? null
-            : this.Bump switch
-            {
-                ChangeLevel.Major => new NuGetVersion(baseVersion.Major + 1, 0, 0),
-                ChangeLevel.Minor => new NuGetVersion(baseVersion.Major, baseVersion.Minor + 1, 0),
-                ChangeLevel.Patch => new NuGetVersion(baseVersion.Major, baseVersion.Minor, baseVersion.Patch + 1),
-                _ => null,
-            };
     }
 
     /// <summary>

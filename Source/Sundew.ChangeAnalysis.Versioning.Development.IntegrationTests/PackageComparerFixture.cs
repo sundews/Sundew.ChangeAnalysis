@@ -10,7 +10,9 @@ namespace Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using AwesomeAssertions;
+using Sundew.Base.Collections.Immutable;
 using Sundew.ChangeAnalysis.Versioning.Packaging;
 
 /// <summary>
@@ -393,5 +395,53 @@ public class PackageComparerFixture
         result.DeclaredLevel.Should().Be(ChangeLevel.Minor);
         result.GetRequiredLevel().Should().Be(ChangeLevel.Minor);
         result.GetRequiredLevel(VersionsBelowOne.Strict).Should().Be(ChangeLevel.Major);
+    }
+
+    [Test]
+    public void Compare_When_APackageWasCompiledFromItsProject_Then_ItsApiShouldBeComparedWithTheRelease()
+    {
+        using var directory = new TemporaryDirectory();
+        var release = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), directory);
+        var projectBase = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithEmptyFramework("net10.0"), directory) with { IsFromProject = true, Api = new PackageApi.NotCompiled() };
+        var predicted = TestPackages.Read(new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", OrderWithoutCancel), directory) with { IsFromProject = true, Api = new PackageApi.Predicted() };
+
+        var result = PackageComparer.Compare(projectBase, predicted, new PackageComparisonOptions { ApiBase = release });
+
+        TestPackages.Format(result).Should().Contain("MA18 M:Shop.Order.Cancel net10.0");
+        result.IsApiCompared.Should().BeTrue();
+        result.ApiBasePackage.Should().BeSameAs(release);
+        result.Level.Should().Be(ChangeLevel.Major);
+    }
+
+    [Test]
+    public void Compare_When_ATypeOfThePredictedApiComesFromAProjectThatIsNotPacked_Then_ItShouldBeReadFromTheReferencedAssembly()
+    {
+        using var directory = new TemporaryDirectory();
+        var core = new SamplePackage("Shop.Core", "1.0.1").WithAssembly("net10.0", "namespace Shop.Core { public class Disposable : System.IDisposable { public void Dispose() { } } }").GetAssembly("net10.0");
+        var release = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", "namespace Shop { public class Order : System.IDisposable { public void Dispose() { } } }"), directory);
+        var projectBase = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithEmptyFramework("net10.0"), directory) with { IsFromProject = true, Api = new PackageApi.NotCompiled() };
+        var predicted = TestPackages.Read(new SamplePackage("Shop", "1.0.1").WithAssembly("net10.0", "namespace Shop { public class Order : Shop.Core.Disposable { } }", references: [core]), directory) with { IsFromProject = true, Api = new PackageApi.Predicted() };
+        predicted = predicted with { Frameworks = predicted.Frameworks.Select(x => x with { ReferencedAssemblies = new[] { new PackageAssembly("Shop.Core.dll", [.. core]) }.ToValueArray() }).ToValueArray() };
+
+        var result = PackageComparer.Compare(projectBase, predicted, new PackageComparisonOptions { ApiBase = release });
+
+        // Shop.Core is a project that is not built yet, and no package has it, so Order still implements IDisposable through it.
+        TestPackages.Format(result).Should().Equal("MI06 T:Shop.Order net10.0");
+    }
+
+    [Test]
+    public void Compare_When_APackageCouldNotBeCompiledFromItsProject_Then_ItsApiShouldNotBeComparedWithTheReason()
+    {
+        using var directory = new TemporaryDirectory();
+        var release = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithAssembly("net10.0", Order), directory);
+        var projectBase = TestPackages.Read(new SamplePackage("Shop", "1.0.0").WithEmptyFramework("net10.0"), directory) with { IsFromProject = true, Api = new PackageApi.NotCompiled() };
+        var notPredicted = projectBase with { Version = NuGet.Versioning.NuGetVersion.Parse("1.0.1"), Api = new PackageApi.NotPredicted("the source generator failed") };
+
+        var result = PackageComparer.Compare(projectBase, notPredicted, new PackageComparisonOptions { ApiBase = release });
+
+        result.IsApiCompared.Should().BeFalse();
+        result.ApiNote.Should().Be("the source generator failed");
+        result.ApiBasePackage.Should().BeNull();
+        result.Findings.Should().NotContain(x => x.Rule.Id.StartsWith("MA", StringComparison.Ordinal));
     }
 }

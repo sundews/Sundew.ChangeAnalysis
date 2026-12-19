@@ -22,8 +22,6 @@ using Sundew.Base;
 /// </summary>
 public sealed class DotnetProjectEvaluationRunner : IProjectEvaluationRunner
 {
-    private const string DotnetName = "dotnet";
-    private const string PathVariable = "PATH";
     private static readonly UTF8Encoding Utf8 = new(false);
 
     // What the build that runs the tool, if one does, sets for its own MSBuild, which would make MSBuild load another SDK than the one that global.json chooses.
@@ -37,7 +35,7 @@ public sealed class DotnetProjectEvaluationRunner : IProjectEvaluationRunner
     /// <param name="executable">The dotnet executable, or <c>null</c> for the one that runs this process, if it is one, and otherwise the one in the directories of the path of the environment.</param>
     public DotnetProjectEvaluationRunner(string? executable = null)
     {
-        this.executable = executable ?? FindDotnet();
+        this.executable = executable ?? DotnetExecutable.Find();
     }
 
     /// <summary>
@@ -126,28 +124,6 @@ public sealed class DotnetProjectEvaluationRunner : IProjectEvaluationRunner
             Kill(process);
             throw;
         }
-    }
-
-    private static string FindDotnet()
-    {
-        // The tool runs on the dotnet that started it, whose SDKs are the ones that global.json chooses from. A name without a directory is only looked for in the path of the environment,
-        // and never in the current directory, where a repository could have put an executable of that name.
-        var fileName = OperatingSystem.IsWindows() ? DotnetName + ".exe" : DotnetName;
-        if (Environment.ProcessPath is { } processPath && string.Equals(Path.GetFileName(processPath), fileName, StringComparison.OrdinalIgnoreCase))
-        {
-            return processPath;
-        }
-
-        foreach (var directory in Environment.GetEnvironmentVariable(PathVariable)?.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? [])
-        {
-            var unquotedDirectory = directory.Trim('"');
-            if (Path.IsPathFullyQualified(unquotedDirectory) && File.Exists(Path.Combine(unquotedDirectory, fileName)))
-            {
-                return Path.Combine(unquotedDirectory, fileName);
-            }
-        }
-
-        return fileName;
     }
 
     private static void Kill(Process process)

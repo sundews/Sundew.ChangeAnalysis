@@ -1,0 +1,673 @@
+﻿// --------------------------------------------------------------------------------------------------------------------
+// <copyright file="PredictionApiFixture.cs" company="Sundews">
+// Copyright (c) Sundews. All rights reserved.
+// Licensed under the MIT license. See LICENSE file in the project root for full license information.
+// </copyright>
+// --------------------------------------------------------------------------------------------------------------------
+
+namespace Sundew.ChangeAnalysis.Versioning.Tool.Development.IntegrationTests;
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using AwesomeAssertions;
+using Microsoft.CodeAnalysis;
+using Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
+
+/// <summary>
+/// Tests that the prediction compares the public API before the build: MSBuild gives the compiler arguments of the restored projects, which are compiled in memory and compared with the packages of the release.
+/// </summary>
+[ParallelLimiter<DotnetParallelLimit>]
+public class PredictionApiFixture
+{
+    private const string GeneratorProjectPath = "src/Shop.Generators/Shop.Generators.csproj";
+    private const string GeneratorReference = "<ProjectReference Include=\"..\\Shop.Generators\\Shop.Generators.csproj\" OutputItemType=\"Analyzer\" ReferenceOutputAssembly=\"false\" />";
+    private const string GeneratorPath = "src/Shop.Generators/ShopGenerator.cs";
+    private const string Generated = "namespace Shop;\n\npublic static class Generated\n{\n    public static int A() => 1;\n}\n";
+
+    [Test]
+    public async Task Run_When_APublicMemberWasRemoved_Then_BumpShouldBeMajor()
+    {
+        using var release = new Release(order: "namespace Shop;\n\npublic class Order\n{\n    public int Count() => 1;\n\n    public int Total() => 2;\n}\n");
+        release.Repository.Write(Release.OrderPath, Release.Order);
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop against its project at v.1.0.0").And.Contain("and its public API against Shop 1.0.0: major changes.")
+            .And.Contain("MA").And.Contain("'Shop.Order.Total()'").And.NotContain("SVA1003");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var package = resultFile.RootElement.GetProperty("packages")[0];
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("level").GetString().Should().Be("major");
+    }
+
+    [Test]
+    public async Task Run_When_APublicTypeWasAdded_Then_BumpShouldBeMinor()
+    {
+        using var release = new Release();
+        release.Repository.Write("src/Shop/Customer.cs", "namespace Shop;\n\npublic class Customer { }\n");
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("minor" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("  MI03 minor: The class 'Shop.Customer' was added. (Shop.dll, net10.0) at src/Shop/Customer.cs(3)");
+    }
+
+    [Test]
+    public async Task Run_When_ASignatureChanged_Then_BumpShouldBeMajor()
+    {
+        using var release = new Release();
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.Order.Count").And.Contain("at src/Shop/Order.cs(5)");
+    }
+
+    [Test]
+    public async Task Run_When_ObsoleteWithAnErrorWasAdded_Then_BumpShouldBeMajor()
+    {
+        using var release = new Release();
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("    public int Count()", "    [System.Obsolete(\"Use another.\", true)]\n    public int Count()"));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("  MA46 major: The attribute 'System.ObsoleteAttribute' was added to the method 'Shop.Order.Count()'.");
+    }
+
+    [Test]
+    public async Task Run_When_TheApiThatAGeneratorOfTheRepositoryMakesChanged_Then_TheGeneratedApiShouldBeCompared()
+    {
+        using var release = new Release(items: GeneratorReference, setUp: repository => WriteGenerator(repository, Generated));
+        WriteGenerator(release.Repository, Generated.Replace("public static int A() => 1;", "public static int B() => 1;"));
+
+        var result = await release.RunAsync();
+
+        // The generator is compiled from its project and run in memory, as the build runs it, so the method that it no longer makes is removed.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Generated.A()'").And.Contain("'Shop.Generated.B()'").And.NotContain("SVA1003");
+    }
+
+    [Test]
+    public async Task Run_When_AGeneratorOfTheRepositoryThrows_Then_TheApiShouldNotBeComparedWithAWarning()
+    {
+        using var release = new Release(items: GeneratorReference, setUp: repository => WriteGenerator(repository, Generated));
+        release.Repository.Write(GeneratorPath, GeneratorSource(Generated).Replace("context.RegisterPostInitializationOutput(", "throw new System.InvalidOperationException(\"Broken.\");\n        context.RegisterPostInitializationOutput("));
+
+        var result = await release.RunAsync();
+
+        // The build would only warn about the generator, so the prediction does not fail, and it does not pass the API off as compared either.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Error.Should().Contain("  The public API was not compared: the assemblies of Shop could not be compiled from its project:")
+            .And.Contain("Broken.")
+            .And.Contain("warning SVA1003: The bump is predicted from the projects before the build, and the public API of Shop was not compared");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var package = resultFile.RootElement.GetProperty("packages").EnumerateArray().Single(x => x.GetProperty("id").GetString() == "Shop");
+        package.GetProperty("apiCompared").GetBoolean().Should().BeFalse();
+        package.GetProperty("apiNote").GetString().Should().Contain("Broken.");
+        package.GetProperty("apiBase").ValueKind.Should().Be(JsonValueKind.Null);
+        result.Error.Should().Contain("Shop against its project at v.1.0.0").And.NotContain("its public API against Shop 1.0.0");
+    }
+
+    [Test]
+    public async Task Run_When_AGeneratorOfTheRepositoryWritesToTheConsole_Then_TheOutputShouldOnlyHaveTheBump()
+    {
+        using var release = new Release(items: GeneratorReference, setUp: repository => WriteGenerator(repository, Generated));
+        release.Repository.Write(GeneratorPath, GeneratorSource(Generated).Replace("context.RegisterPostInitializationOutput(", "System.Console.WriteLine(\"ShopGenerator: initializing\");\n        context.RegisterPostInitializationOutput("));
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+
+        var result = await release.RunAsync();
+
+        // The generator runs in the process of sva, whose standard output a pipeline reads the bump from. A build shows the output of a generator to nobody.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("ShopGenerator: initializing");
+    }
+
+    [Test]
+    public async Task Run_When_ALibraryReferencesAnotherOfTheRepository_Then_BothShouldBeComparedWithTheOtherCompiledFromItsProject()
+    {
+        const string money = "namespace Shop.Core;\n\npublic class Money\n{\n    public decimal Amount => 0;\n\n    public string Currency => \"EUR\";\n}\n";
+        using var release = new Release(
+            items: "<ProjectReference Include=\"..\\Shop.Core\\Shop.Core.csproj\" />",
+            order: "namespace Shop;\n\npublic class Order\n{\n    public Shop.Core.Money Total() => new();\n}\n",
+            setUp: repository =>
+            {
+                repository.Write("src/Shop.Core/Shop.Core.csproj", Release.Library());
+                repository.Write("src/Shop.Core/Money.cs", money);
+            });
+        release.Repository.Write("src/Shop.Core/Money.cs", money.Replace("\n\n    public string Currency => \"EUR\";", string.Empty));
+
+        var result = await release.RunAsync();
+
+        // Shop is compiled against Shop.Core as it is now, which is not built, and its own API did not change.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.Core against its project at v.1.0.0").And.Contain("and its public API against Shop.Core 1.0.0: major changes.")
+            .And.Contain("'Shop.Core.Money.Currency'")
+            .And.Contain("and its public API against Shop 1.0.0: no change that the comparison sees.");
+    }
+
+    [Test]
+    public async Task Run_When_APublicMemberOfOneFrameworkWasRemoved_Then_TheFindingShouldNameOnlyThatFramework()
+    {
+        const string order = "namespace Shop;\n\npublic class Order\n{\n    public int Count() => 1;\n#if NET10_0_OR_GREATER\n\n    public int Total() => 2;\n#endif\n}\n";
+        using var release = new Release(targetFrameworks: "net8.0;net10.0", order: order);
+        release.Repository.Write(Release.OrderPath, order.Replace("#if NET10_0_OR_GREATER\n\n    public int Total() => 2;\n#endif\n", string.Empty));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Order.Total()'").And.Contain("(Shop.dll, net10.0)");
+    }
+
+    [Test]
+    public async Task Run_When_APackedProjectIsNotCSharp_Then_ItsApiShouldNotBeComparedWithAWarning()
+    {
+        using var release = new Release(setUp: repository => WriteVisualBasic(repository, isPackable: true));
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        var result = await release.RunAsync();
+
+        // A build compiles VB with its own compiler, which the prediction does not run, so the API of its package is not compared, and the API of the others is.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("The public API was not compared: the assemblies of Shop.Basket could not be compiled from its project: net10.0: it is a VB project, and only C# projects are compiled.")
+            .And.Contain("warning SVA1003: The bump is predicted from the projects before the build, and the public API of Shop.Basket was not compared");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var packages = resultFile.RootElement.GetProperty("packages").EnumerateArray().ToDictionary(x => x.GetProperty("id").GetString()!, x => x.GetProperty("apiCompared").GetBoolean());
+        packages.Should().Equal(new Dictionary<string, bool> { ["Shop"] = true, ["Shop.Basket"] = false });
+    }
+
+    [Test]
+    public async Task Run_When_AProjectThatIsNotCSharpIsOnlyBuiltFirst_Then_ThePredictionShouldNotNoticeIt()
+    {
+        using var release = new Release(items: "<ProjectReference Include=\"..\\Shop.Basket\\Shop.Basket.vbproj\" ReferenceOutputAssembly=\"false\" />", setUp: repository => WriteVisualBasic(repository, isPackable: false));
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Order.Count()'").And.NotContain("SVA1003");
+    }
+
+    [Test]
+    [Arguments("<IncludeBuildOutput>false</IncludeBuildOutput><NoWarn>NU5128</NoWarn>", "<ProjectReference Include=\"..\\Shop\\Shop.csproj\" />")]
+    [Arguments("<OutputType>Exe</OutputType><PackAsTool>true</PackAsTool><ToolCommandName>shop-all</ToolCommandName>", "")]
+    public async Task Run_When_APackageHasNoAssembliesToCompileAgainstAndADeclarationChanged_Then_ItsApiShouldBeComparedWithoutChangedDeclarations(string properties, string items)
+    {
+        // A package that only brings others, or a .NET tool, packs no assemblies that code compiles against, as its package from a build has none: there is no public API that the declarations could change.
+        const string marker = "namespace Shop.All;\n\npublic static class Marker\n{\n    public static void Main() { }\n}\n";
+        using var release = new Release(setUp: repository =>
+        {
+            repository.Write("src/Shop.All/Shop.All.csproj", Release.Library(properties, items));
+            repository.Write("src/Shop.All/Marker.cs", marker);
+        });
+        release.Repository.Write("src/Shop.All/Marker.cs", marker.Replace("    public static void Main() { }\n", "    public static void Main() { }\n\n    public static int Count() => 1;\n"));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.All against its project at v.1.0.0").And.NotContain("The public API was not compared").And.NotContain("the public API of Shop.All was not compared");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var package = resultFile.RootElement.GetProperty("packages").EnumerateArray().Single(x => x.GetProperty("id").GetString() == "Shop.All");
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("apiNote").ValueKind.Should().Be(JsonValueKind.Null);
+        package.TryGetProperty("changedDeclarations", out _).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task Run_When_TheApiUsesATypeOfAPackageThatWasAdded_Then_TheTypeShouldBeReadFromItsProject()
+    {
+        using var release = new Release(order: "namespace Shop;\n\npublic class Order : System.IDisposable\n{\n    public void Dispose() { }\n\n    public int Count() => 1;\n}\n");
+        release.Repository.Write("src/Shop.Core/Shop.Core.csproj", Release.Library());
+        release.Repository.Write("src/Shop.Core/Disposable.cs", "namespace Shop.Core;\n\npublic class Disposable : System.IDisposable\n{\n    public void Dispose() { }\n}\n");
+        release.Repository.Write(Release.LibraryProjectPath, Release.Library(items: "<ProjectReference Include=\"..\\Shop.Core\\Shop.Core.csproj\" />"));
+        release.Repository.Write(Release.OrderPath, "namespace Shop;\n\npublic class Order : Shop.Core.Disposable\n{\n    public int Count() => 1;\n}\n");
+
+        var result = await release.RunAsync();
+
+        // Shop.Core has no package yet, and its project is not built, so its compilation tells that Order still implements IDisposable, as a comparison of the packages would.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("minor" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("  MI06 minor: The class 'Shop.Order' now derives from 'Shop.Core.Disposable'.").And.NotContain("MA11").And.NotContain("MA18");
+    }
+
+    [Test]
+    public async Task Run_When_XamlUsesATypeOfItsProject_Then_TheTypeHelperOfTheDesignTimeBuildShouldNotBeCompared()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.Test("WPF is built on Windows only.");
+        }
+
+        using var release = new Release(
+            targetFrameworks: "net10.0-windows",
+            setUp: repository =>
+            {
+                repository.Write(Release.LibraryProjectPath, Release.Library("<UseWPF>true</UseWPF>", targetFrameworks: "net10.0-windows"));
+                repository.Write("src/Shop/View.xaml", "<UserControl x:Class=\"Shop.View\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" xmlns:local=\"clr-namespace:Shop\">\n  <local:Inner x:Name=\"inner\" />\n</UserControl>\n");
+                repository.Write("src/Shop/View.xaml.cs", "namespace Shop;\n\npublic class Inner : System.Windows.Controls.Control\n{\n}\n\npublic partial class View : System.Windows.Controls.UserControl\n{\n    public View() => this.InitializeComponent();\n}\n");
+            });
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+
+        var result = await release.RunAsync();
+
+        // The design-time build generates XamlGeneratedNamespace.GeneratedInternalTypeHelper for XAML that uses a type of its project, and a build only when the type is internal.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        result.Error.Should().NotContain("GeneratedInternalTypeHelper");
+    }
+
+    [Test]
+    public async Task Run_When_GlobalJsonPinsAnSdkOfDotnet8_Then_ThePredictionShouldUseIt()
+    {
+        var sdk = await GetSdkAsync(8);
+        if (sdk == null)
+        {
+            Skip.Test("No SDK of .NET 8 is installed.");
+        }
+
+        using var release = new Release(targetFrameworks: "net8.0", setUp: repository => repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n"));
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        var result = await release.RunAsync();
+
+        // The build host runs the MSBuild of that SDK on its runtime.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("sdk").GetProperty("version").GetString().Should().Be(sdk);
+        resultFile.RootElement.GetProperty("packages")[0].GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+    }
+
+    [Test]
+    public async Task Run_When_TheProjectsArePredicted_Then_TheRepositoryShouldNotChange()
+    {
+        using var release = new Release(
+            items: "<ProjectReference Include=\"..\\Shop.Core\\Shop.Core.csproj\" />",
+            order: "namespace Shop;\n\npublic class Order\n{\n    public Shop.Core.Money Total() => new();\n}\n",
+            setUp: repository =>
+            {
+                repository.Write("src/Shop.Core/Shop.Core.csproj", Release.Library());
+                repository.Write("src/Shop.Core/Money.cs", "namespace Shop.Core;\n\npublic class Money { }\n");
+            });
+        release.Repository.Write(Release.OrderPath, "namespace Shop;\n\npublic class Order\n{\n    public Shop.Core.Money Total() => new() ;\n}\n");
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync();
+
+        // The design-time builds write to a folder of sva: no file or folder of the repository is added, changed or removed, also in bin and obj.
+        result.ExitCode.Should().Be(0, result.Error);
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    public async Task Run_When_TheReleasePackageIsMissing_Then_ExitCodeShouldBeOneWithThePackage()
+    {
+        using var release = new Release();
+        foreach (var package in Directory.GetFiles(release.FeedPath, "Shop.1.0.0.nupkg"))
+        {
+            File.Delete(package);
+        }
+
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+
+        var result = await release.RunAsync();
+
+        // Without the release, the API that a build would be compared with is not known.
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().Contain("error SVA1001: The packages of v.1.0.0").And.Contain("are not found: Shop 1.0.0 is in neither the global packages folder nor the NuGet sources of the repository");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseHasNoVersion_Then_TheApiShouldNotBeComparedWithAWarning()
+    {
+        using var release = new Release();
+        release.Repository.Write("README.md", "# Shop\n");
+        release.Repository.Commit("Readme");
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        // The commit after the release has no tag, so it has no version.
+        var result = await release.RunAsync("src", true, "--since", "commit:HEAD~1");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Error.Should().Contain("has no version, so there is no release to compare the public API with");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var package = resultFile.RootElement.GetProperty("packages")[0];
+        package.GetProperty("apiCompared").GetBoolean().Should().BeFalse();
+        package.GetProperty("apiBase").ValueKind.Should().Be(JsonValueKind.Null);
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseIsTheCommitOfTheReleaseWithItsVersion_Then_TheApiShouldBeComparedWithTheRelease()
+    {
+        using var release = new Release();
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        // The commit names no release, and the version that it was released as tells which packages the API is compared with, as the name of its tag does.
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("and its public API against Shop 1.0.0: major changes.")
+            .And.Contain("Shop.Order.Count").And.Contain("at src/Shop/Order.cs(5)")
+            .And.NotContain("The next version")
+            .And.NotContain("has no version");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
+        resultFile.RootElement.TryGetProperty("nextVersion", out _).Should().BeFalse();
+        var package = resultFile.RootElement.GetProperty("packages")[0];
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("apiBase").GetString().Should().Be("package");
+    }
+
+    [Test]
+    public async Task Run_When_TheProjectsAreNotRestored_Then_ExitCodeShouldBeOneWithTheRestore()
+    {
+        using var release = new Release();
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+        Directory.Delete(release.Repository.GetPath("src/Shop/obj"), true);
+
+        var result = await release.RunAsync(restores: false);
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().Contain("error SVA1001:").And.Contain("Shop.csproj' is not restored").And.Contain("Restore the projects before the prediction");
+    }
+
+    [Test]
+    public async Task Run_When_TheRestoreIsOutOfDate_Then_ExitCodeShouldBeOneWithTheRestore()
+    {
+        // The release was packed, and so restored, with the version before.
+        using var release = new Release(centralPackages: "<PackageVersion Include=\"Newtonsoft.Json\" Version=\"12.0.3\" />");
+        release.Repository.Write("Directory.Packages.props", Release.CentralPackages("<PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />"));
+
+        var result = await release.RunAsync(restores: false);
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("error SVA1001:").And.Contain("is out of date: net10.0 references Newtonsoft.Json [13.0.3, ), and the assets file has [12.0.3, ).");
+    }
+
+    [Test]
+    public async Task Run_When_GlobalJsonPinsAnSdk_Then_ThePredictionShouldUseIt()
+    {
+        var sdk = await GetPinnableSdkAsync();
+        using var release = new Release(setUp: repository => repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n"));
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("sdk").GetProperty("version").GetString().Should().Be(sdk);
+        resultFile.RootElement.GetProperty("packages")[0].GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+    }
+
+    [Test]
+    public async Task Run_When_APublicMemberWasRemovedAndTheBaseIsComparedWithItsSources_Then_BumpShouldBeMajorWithoutAPackageOfTheRelease()
+    {
+        // The release was not packed: the API is compared with the projects at the commit of the release, compiled as the projects are.
+        using var release = new Release(order: "namespace Shop;\n\npublic class Order\n{\n    public int Count() => 1;\n\n    public int Total() => 2;\n}\n", tag: false);
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(Release.OrderPath, Release.Order);
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync("src", "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("which are restored in a temporary copy and compiled as the projects are (--base sources), so no package of the release is read")
+            .And.Contain("Shop against its project at").And.Contain("and its public API against the one compiled from it: major changes.")
+            .And.Contain("'Shop.Order.Total()'").And.Contain("at src/Shop/Order.cs(7) before the change")
+            .And.NotContain("The next version")
+            .And.NotContain("SVA1001").And.NotContain("are not found");
+        Directory.EnumerateFileSystemEntries(release.FeedPath).Should().BeEmpty();
+        Directory.Exists(Path.Combine(release.GlobalPackagesPath, "shop")).Should().BeFalse();
+        Snapshot(release.Repository.Path).Should().Equal(before);
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
+        resultFile.RootElement.TryGetProperty("nextVersion", out _).Should().BeFalse();
+        var package = resultFile.RootElement.GetProperty("packages")[0];
+        package.GetProperty("base").GetString().Should().Be("project");
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("apiBase").GetString().Should().Be("sources");
+        package.GetProperty("level").GetString().Should().Be("major");
+    }
+
+    [Test]
+    [Arguments("public int Count() => 2;", "patch", "PA01 patch")]
+    [Arguments("// The number of items.\n    public int Count() => 1;", "none", "no change that the comparison sees")]
+    public async Task Run_When_NothingPublicChangedAndTheBaseIsComparedWithItsSources_Then_BumpShouldBeThatOfTheChange(string member, string expectedBump, string expectedText)
+    {
+        using var release = new Release(tag: false);
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", member));
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(expectedBump + Environment.NewLine, result.Error);
+        result.Error.Should().Contain(expectedText).And.NotContain("major").And.NotContain("minor");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var package = resultFile.RootElement.GetProperty("packages")[0];
+        package.GetProperty("apiCompared").GetBoolean().Should().BeTrue();
+        package.GetProperty("apiBase").GetString().Should().Be("sources");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseHasNoVersionAndIsComparedWithItsSources_Then_TheApiShouldBeCompared()
+    {
+        using var release = new Release(tag: false);
+        release.Repository.Write("README.md", "# Shop\n");
+        release.Repository.Commit("Readme");
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("public int Count() => 1;", "public long Count() => 1;"));
+
+        // The commit after the release has no version, which the sources at it do not need.
+        var result = await release.RunAsync("src", true, "--since", "commit:HEAD~1", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.Order.Count").And.NotContain("has no version");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("baseVersion").ValueKind.Should().Be(JsonValueKind.Null);
+        resultFile.RootElement.TryGetProperty("nextVersion", out _).Should().BeFalse();
+        resultFile.RootElement.GetProperty("packages")[0].GetProperty("apiBase").GetString().Should().Be("sources");
+    }
+
+    [Test]
+    public async Task Run_When_ALibraryReferencesAnotherAndTheBaseIsComparedWithItsSources_Then_BothShouldBeCompiledAtTheBase()
+    {
+        using var release = new Release(
+            items: "<ProjectReference Include=\"..\\Shop.Core\\Shop.Core.csproj\" />",
+            order: "namespace Shop;\n\npublic class Order\n{\n    public Shop.Core.Money Total() => new();\n}\n",
+            tag: false,
+            setUp: repository =>
+            {
+                repository.Write("src/Shop.Core/Shop.Core.csproj", Release.Library());
+                repository.Write("src/Shop.Core/Money.cs", "namespace Shop.Core;\n\npublic class Money\n{\n    public int Cents { get; set; }\n}\n");
+            });
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write("src/Shop.Core/Money.cs", "namespace Shop.Core;\n\npublic class Money\n{\n}\n");
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.Core against its project at").And.Contain("Shop.Core.Money.Cents").And.Contain("Shop against its project at");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var packages = resultFile.RootElement.GetProperty("packages").EnumerateArray().ToDictionary(x => x.GetProperty("id").GetString()!, x => x);
+        packages["Shop"].GetProperty("level").GetString().Should().Be("none");
+        packages["Shop"].GetProperty("apiBase").GetString().Should().Be("sources");
+        packages["Shop.Core"].GetProperty("level").GetString().Should().Be("major");
+        packages["Shop.Core"].GetProperty("apiBase").GetString().Should().Be("sources");
+    }
+
+    [Test]
+    public async Task Run_When_APackageWasRemovedAndTheBaseIsComparedWithItsSources_Then_ItShouldBeRemoved()
+    {
+        using var release = new Release(withMoney: true, tag: false);
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        Directory.Delete(release.Repository.GetPath("src/Shop.Money"), true);
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("MA51 major: Shop.Money was removed");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("removedPackages")[0].GetProperty("id").GetString().Should().Be("Shop.Money");
+        resultFile.RootElement.GetProperty("packages")[0].GetProperty("apiBase").GetString().Should().Be("sources");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseCannotBeRestored_Then_ExitCodeShouldBeOneWithTheErrorsOfTheRestore()
+    {
+        // The feed of the repository does not have the package that the release referenced.
+        using var release = new Release(items: "<PackageReference Include=\"Shop.Missing\" Version=\"1.0.0\" />", tag: false);
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(Release.LibraryProjectPath, Release.Library());
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().Contain("error SVA1001: The projects at").And.Contain("could not be restored (exit code 1), so their public API cannot be compiled:").And.Contain("NU1101").And.Contain("Shop.Missing");
+    }
+
+    [Test]
+    public async Task Run_When_TwoProjectsHaveTheSameFileNameAndTheBaseIsComparedWithItsSources_Then_BothShouldBeRestoredAndCompared()
+    {
+        // A solution refuses two projects of the same name (MSB5004), so the solution that the copy is restored with names them apart.
+        using var release = new Release(
+            tag: false,
+            setUp: repository =>
+            {
+                repository.Write("src/Legacy/Shop/Shop.csproj", Release.Library("<AssemblyName>Shop.Legacy</AssemblyName><PackageId>Shop.Legacy</PackageId>"));
+                repository.Write("src/Legacy/Shop/Cart.cs", "namespace Shop.Legacy;\n\npublic class Cart\n{\n    public int Count() => 1;\n}\n");
+            });
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write("src/Legacy/Shop/Cart.cs", "namespace Shop.Legacy;\n\npublic class Cart\n{\n}\n");
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Legacy.Cart.Count()'").And.NotContain("MSB5004").And.NotContain("SVA1001");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        var packages = resultFile.RootElement.GetProperty("packages").EnumerateArray().ToDictionary(x => x.GetProperty("id").GetString()!, x => x);
+        packages["Shop"].GetProperty("level").GetString().Should().Be("none");
+        packages["Shop"].GetProperty("apiBase").GetString().Should().Be("sources");
+        packages["Shop.Legacy"].GetProperty("level").GetString().Should().Be("major");
+        packages["Shop.Legacy"].GetProperty("apiBase").GetString().Should().Be("sources");
+    }
+
+    [Test]
+    public async Task Run_When_TheNuGetConfigIsAboveTheRepositoryAndTheBaseIsComparedWithItsSources_Then_TheBaseShouldBeRestoredWithIt()
+    {
+        // Only the feed that the NuGet.Config above the repository adds has the package that the projects reference, so the copy of the base is restored with that NuGet.Config as the repository is.
+        using var release = new Release(
+            order: "namespace Shop;\n\npublic class Order\n{\n    public int Count() => 1;\n\n    public int Total() => 2;\n}\n",
+            items: "<PackageReference Include=\"Shop.Feed\" Version=\"1.0.0\" />",
+            tag: false,
+            isNuGetConfigAboveRepository: true);
+        new SamplePackage("Shop.Feed", "1.0.0").WithAssembly("netstandard2.0", "namespace Shop.Feed { public static class Catalog { } }").Write(release.FeedPath);
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(Release.OrderPath, Release.Order);
+
+        var result = await release.RunAsync("src", true, "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Order.Total()'")
+            .And.Contain("copied as far above the copy: " + Path.Combine(Path.GetDirectoryName(release.Repository.Path)!, "NuGet.Config"))
+            .And.NotContain("NU1101").And.NotContain("SVA1001");
+    }
+
+    private static void WriteGenerator(Git.Development.IntegrationTests.TemporaryRepository repository, string generated)
+    {
+        // The generator references the compiler that the tests run with, which no SDK is older than, so that no package is needed to restore it.
+        var compiler = typeof(Compilation).Assembly.Location;
+        repository.Write(GeneratorProjectPath, Release.Library("<IsPackable>false</IsPackable>", $"<Reference Include=\"Microsoft.CodeAnalysis\" HintPath=\"{compiler}\" Private=\"false\" />", version: null));
+        repository.Write(GeneratorPath, GeneratorSource(generated));
+    }
+
+    private static void WriteVisualBasic(Git.Development.IntegrationTests.TemporaryRepository repository, bool isPackable)
+    {
+        repository.Write("src/Shop.Basket/Shop.Basket.vbproj", Release.Library(isPackable ? string.Empty : "<IsPackable>false</IsPackable>"));
+        repository.Write("src/Shop.Basket/Basket.vb", "Public Class Basket\n    Public Function Count() As Integer\n        Return 1\n    End Function\nEnd Class\n");
+    }
+
+    private static List<string> Snapshot(string directory)
+    {
+        // Every folder and every file with a hash of its content, without the repository of git.
+        return Directory.EnumerateFileSystemEntries(directory, "*", SearchOption.AllDirectories)
+            .Select(x => Path.GetRelativePath(directory, x).Replace('\\', '/'))
+            .Where(x => x != ".git" && !x.StartsWith(".git/", StringComparison.Ordinal))
+            .Order(StringComparer.Ordinal)
+            .Select(x => File.Exists(Path.Combine(directory, x)) ? $"{x} {Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Path.Combine(directory, x))))}" : $"{x}/")
+            .ToList();
+    }
+
+    private static string GeneratorSource(string generated)
+    {
+        return $$""""
+            namespace Shop.Generators;
+
+            using Microsoft.CodeAnalysis;
+
+            [Generator]
+            public sealed class ShopGenerator : IIncrementalGenerator
+            {
+                public void Initialize(IncrementalGeneratorInitializationContext context)
+                {
+                    context.RegisterPostInitializationOutput(x => x.AddSource("Generated.g.cs", """
+            {{generated}}
+            """));
+                }
+            }
+
+            """";
+    }
+
+    private static async Task<string?> GetSdkAsync(int major)
+    {
+        // The newest SDK of a major version of .NET that is released, when one is installed.
+        using var process = Process.Start(new ProcessStartInfo("dotnet", "--list-sdks") { RedirectStandardOutput = true, UseShellExecute = false })!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        return output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.Split(' ')[0]).Where(x => !x.Contains('-')).Select(Version.Parse).Where(x => x.Major == major).Max()?.ToString();
+    }
+
+    private static async Task<string> GetPinnableSdkAsync()
+    {
+        // An SDK of .NET 10 when there is one besides the newest, so that the pin is seen to be followed; otherwise the newest.
+        using var process = Process.Start(new ProcessStartInfo("dotnet", "--list-sdks") { RedirectStandardOutput = true, UseShellExecute = false })!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var versions = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.Split(' ')[0]).Where(x => !x.Contains('-')).Select(Version.Parse).ToList();
+        var dotnet10 = versions.Where(x => x.Major == 10).ToList();
+        return (dotnet10.Count > 0 ? dotnet10.Max() : versions.Max())!.ToString();
+    }
+}

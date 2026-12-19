@@ -74,6 +74,21 @@ public class GitFixture
     }
 
     [Test]
+    public async Task Run_When_AMemberWasRemovedSinceTheReleaseWithAPatchMaximum_Then_TheErrorShouldSayTheLineIsBeforeTheChange()
+    {
+        using var release = new Release();
+        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty));
+        release.Repository.Commit("Removed Cancel");
+
+        var result = await release.RunAsync("1.0.1", "--max-bump", "patch");
+
+        // The line of a removed member is one of the file at the release, which the error says as the findings do.
+        result.ExitCode.Should().Be(2, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine);
+        result.Error.Should().Contain("error SVA1002: The changes need a major bump, and --max-bump patch allows at most a patch bump: MA18 Shop at Shop/Order.cs(7) before the change: The method 'Shop.Order.Cancel()' was removed.");
+    }
+
+    [Test]
     public async Task Run_When_FilesOutsideTheProjectsChanged_Then_TheyShouldBeNoChange()
     {
         using var release = new Release();
@@ -233,6 +248,99 @@ public class GitFixture
         location.GetProperty("isBeforeChange").GetBoolean().Should().BeTrue();
         root.GetProperty("unshippedFiles").GetArrayLength().Should().Be(0);
         root.GetProperty("unanalyzedFiles").GetArrayLength().Should().Be(0);
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseIsTheCommitOfTheReleaseWithItsVersion_Then_TheResultShouldBeThatOfItsTag()
+    {
+        using var release = new Release();
+        var resultPath = Path.Combine(release.Repository.Path, "artifacts", "versioning.json");
+        release.Repository.Write(OrderPath, Order.Replace("    public void Cancel() { }\n", string.Empty).Replace("public void Send() { }", "public void Send() { System.Console.WriteLine(); }"));
+        release.Repository.Commit("Removed Cancel");
+
+        var asTag = await release.RunAsync("1.0.1");
+        var asCommit = await release.RunAsync("1.0.1", "--since", $"commit:{release.Commit}", "--base-version", "1.0.0", "--result", resultPath);
+
+        // The commit names no release, and the version that it was released as tells which packages consumers have, as the name of its tag does.
+        asTag.ExitCode.Should().Be(0, asTag.Error);
+        asCommit.ExitCode.Should().Be(0, asCommit.Error);
+        asCommit.Output.Should().Be(asTag.Output).And.Be("major" + Environment.NewLine);
+        string[] expectedLines =
+        [
+            "Shop 1.0.1 against 1.0.0: major changes.",
+            "  MA18 major: The method 'Shop.Order.Cancel()' was removed. (Shop.dll, net10.0) at Shop/Order.cs(7) before the change",
+            "  PA01 patch: The method 'Shop.Order.Send' changed, and the public API shows no difference for it. (Shop.dll, net10.0) at Shop/Order.cs(5)",
+        ];
+        foreach (var line in expectedLines)
+        {
+            asTag.Error.Should().Contain(line);
+            asCommit.Error.Should().Contain(line);
+        }
+
+        asCommit.Error.Should().NotContain("against the sources");
+        using var document = JsonDocument.Parse(File.ReadAllText(resultPath));
+        document.RootElement.GetProperty("bump").GetString().Should().Be("major");
+        document.RootElement.GetProperty("base").GetProperty("commit").GetString().Should().Be(release.Commit);
+        var package = document.RootElement.GetProperty("packages").EnumerateArray().Single();
+        package.GetProperty("base").GetString().Should().Be("package");
+        package.GetProperty("baseVersion").GetString().Should().Be("1.0.0");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseVersionIsGivenForATag_Then_ItShouldReplaceTheVersionInTheNameOfTheTag()
+    {
+        using var release = new Release();
+        release.Repository.Git("tag", "v.0.9.0");
+
+        // The package of 1.0.0 is the release, whatever the name of the tag says.
+        var result = await release.RunAsync("1.0.1", "--since", "tag:v.0.9.0", "--base-version", "1.0.0");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine);
+        result.Error.Should().Contain("Shop 1.0.1 against 1.0.0: no change that the comparison sees.");
+    }
+
+    [Test]
+    [Arguments("")]
+    [Arguments(" ")]
+    [Arguments("\"\"")]
+    [Arguments("''")]
+    public async Task Run_When_TheBaseVersionIsBlank_Then_ItShouldBeAsIfItWasNotGiven(string baseVersion)
+    {
+        using var release = new Release();
+
+        var result = await release.RunAsync("1.0.1", "--since", "commit:HEAD", "--base-version", baseVersion);
+
+        // Without a version, the base that a commit names is compared as its sources.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine);
+        result.Error.Should().Contain($"Shop 1.0.1 against the sources of HEAD ({release.Commit[..7]}): no change that the comparison sees.");
+    }
+
+    [Test]
+    [Arguments("next")]
+    [Arguments("1.0.0.0.0")]
+    [Arguments("v.1.0.0")]
+    public async Task Run_When_TheBaseVersionIsNotAVersion_Then_ExitCodeShouldBeOneWithTheUsage(string baseVersion)
+    {
+        using var release = new Release();
+
+        var result = await release.RunAsync("1.0.1", "--since", $"commit:{release.Commit}", "--base-version", baseVersion);
+
+        result.ExitCode.Should().Be(1);
+        result.Output.Should().BeEmpty();
+        result.Error.Should().StartWith($"Sundew.ChangeAnalysis.Versioning : error SVA1001: The value '{baseVersion}' of '--base-version' is not a version.").And.Contain("Usage: sva --packages <path> [options]");
+    }
+
+    [Test]
+    public async Task Run_When_TheBaseVersionIsGivenWithTheBaseline_Then_ExitCodeShouldBeOne()
+    {
+        using var release = new Release();
+
+        var result = await release.RunAsync("1.0.1", "--since", $"commit:{release.Commit}", "--base-version", "1.0.0", "--baseline", release.FeedPath);
+
+        result.ExitCode.Should().Be(1);
+        result.Error.Should().Contain("error SVA1001: The options '--base-version' and '--baseline' cannot be given together");
     }
 
     [Test]

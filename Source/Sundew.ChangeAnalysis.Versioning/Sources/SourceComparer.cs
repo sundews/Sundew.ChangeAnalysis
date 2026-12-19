@@ -91,7 +91,7 @@ public static class SourceComparer
             if (paths.Any(IsSourceFile))
             {
                 var oldRelativePath = oldPath == null ? relativePath : GetRelativePath(root, oldPath) ?? relativePath;
-                if (!CompareSourceFile(assemblies, oldPath, path, oldText, text, relativePath, oldRelativePath, changes, notes, options.ComparesApi, cancellationToken))
+                if (!CompareSourceFile(assemblies, oldPath, path, oldText, text, relativePath, oldRelativePath, changes, notes, options, cancellationToken))
                 {
                     unshippedFiles.Add(relativePath);
                 }
@@ -194,9 +194,9 @@ public static class SourceComparer
             }
         }
 
-        foreach (var packageChanges in changes.Values)
+        foreach (var (packageId, packageChanges) in changes)
         {
-            PairMovedDeclarations(packageChanges, options.ComparesApi);
+            PairMovedDeclarations(packageChanges, ComparesApi(options, packageId));
         }
 
         // The paths of files that the base had, or that came from a file it had: those that were changed, deleted or renamed, on both sides of a rename.
@@ -345,7 +345,7 @@ public static class SourceComparer
         string oldRelativePath,
         Dictionary<string, List<SourceChange>> changes,
         Dictionary<string, List<string>> notes,
-        bool comparesApi,
+        SourceComparisonOptions options,
         CancellationToken cancellationToken)
     {
         // Each side of the change belongs to the assemblies that compile it: a file that moved from one project to another left one assembly and joined the other,
@@ -382,7 +382,7 @@ public static class SourceComparer
                 continue;
             }
 
-            foreach (var change in CompareDeclarations(owners, groupOldText, groupText, relativePath, oldRelativePath, comparesApi, cancellationToken))
+            foreach (var change in CompareDeclarations(owners, groupOldText, groupText, relativePath, oldRelativePath, options, cancellationToken))
             {
                 changes[change.Package.Id].Add(change.Change);
             }
@@ -551,7 +551,7 @@ public static class SourceComparer
         string? text,
         string relativePath,
         string oldRelativePath,
-        bool comparesApi,
+        SourceComparisonOptions options,
         CancellationToken cancellationToken)
     {
         // Each framework parses the file with its own preprocessor symbols, and a change counts for the frameworks whose code it changes.
@@ -588,10 +588,11 @@ public static class SourceComparer
         foreach (var assembly in owners)
         {
             var keys = order.Where(x => x.Assembly == assembly).ToList();
+            var comparesApi = ComparesApi(options, assembly.Package.Id);
             if (keys.Count == 0)
             {
                 // Before a build, the documentation file that a build packs is not there to compare, and a change of a documentation comment changes it.
-                if (!comparesApi && assembly.HasDocumentationFile && HaveDocumentationCommentsChanged(oldText, text, assembly.Frameworks.Select(x => x.ParseOptions), cancellationToken))
+                if ((!comparesApi || !options.ComparesDocumentationFiles) && assembly.HasDocumentationFile && HaveDocumentationCommentsChanged(oldText, text, assembly.Frameworks.Select(x => x.ParseOptions), cancellationToken))
                 {
                     yield return (assembly.Package, new SourceChange(VersioningRules.PackedFilesChanged, relativePath, "Only comments changed, and documentation comments among them, so the documentation file that the build writes, and the package packs, changes.", assembly.FileName, assembly.FrameworkNames, new SourceLocation(relativePath, 0), null));
                     continue;
@@ -654,8 +655,13 @@ public static class SourceComparer
 
     private static string DescribeApi(bool comparesApi, string subject)
     {
-        // Without the API, a changed declaration is taken to leave it as it is, which only the packages of a build can tell.
-        return comparesApi ? $"and the public API shows no difference for {subject}." : "and the public API is not compared before the build: sva --packages compares it after the build.";
+        // Without the API, a changed declaration is taken to leave it as it is.
+        return comparesApi ? $"and the public API shows no difference for {subject}." : "and the public API is not compared, so the change is taken to leave it as it is.";
+    }
+
+    private static bool ComparesApi(SourceComparisonOptions options, string packageId)
+    {
+        return options.ComparesApi && !options.PackagesWithoutApi.Contains(packageId);
     }
 
     private static bool HaveDocumentationCommentsChanged(string? oldText, string? text, IEnumerable<CSharpParseOptions> parseOptions, CancellationToken cancellationToken)

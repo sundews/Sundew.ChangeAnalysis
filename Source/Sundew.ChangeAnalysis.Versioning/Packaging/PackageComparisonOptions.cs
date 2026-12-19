@@ -25,10 +25,16 @@ public sealed record PackageComparisonOptions
     public ApiComparisonOptions Api { get; init; } = ApiComparisonOptions.Default;
 
     /// <summary>
-    /// Gets a value indicating whether the public API of the assemblies is compared. It is not compared for packages that were made from the evaluation of their projects,
-    /// which have no assemblies, see <see cref="Package.IsFromProject"/>: whether the types of a dependency are in the public API is then not known either.
+    /// Gets a value indicating whether the public API of the assemblies is compared. It is not compared for packages without assemblies, such as packages that were made from the evaluation of their projects
+    /// without compiling them, see <see cref="Package.Api"/>: whether the types of a dependency are in the public API is then not known either.
     /// </summary>
     public bool ComparesApi { get; init; } = true;
+
+    /// <summary>
+    /// Gets the package whose public API the package is compared with, or <c>null</c> for the base package itself.
+    /// A package that was compiled from its projects before a build is compared with its project at the base for its frameworks, dependencies and files, and with the package of the release for its public API.
+    /// </summary>
+    public Package? ApiBase { get; init; }
 
     /// <summary>
     /// Gets where the dependencies of the base package are looked for, in this order.

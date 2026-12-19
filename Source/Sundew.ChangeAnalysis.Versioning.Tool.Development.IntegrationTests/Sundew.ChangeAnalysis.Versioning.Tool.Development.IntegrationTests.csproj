@@ -16,6 +16,7 @@
     <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\SampleSymbols.cs" Link="SampleSymbols.cs" />
     <Compile Include="..\Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests\TemporaryDirectory.cs" Link="TemporaryDirectory.cs" />
     <Compile Include="..\Sundew.ChangeAnalysis.Git.Development.IntegrationTests\TemporaryRepository.cs" Link="TemporaryRepository.cs" />
+    <Compile Include="..\Sundew.ChangeAnalysis.BuildHost\Protocol.cs" Link="Protocol.cs" />
   </ItemGroup>
 
   <!--

@@ -21,4 +21,11 @@ public sealed record PackageFramework(NuGetFramework Framework, ValueArray<Packa
     /// Gets the short name of the framework, such as <c>net10.0</c>.
     /// </summary>
     public string Name => this.Framework.GetShortFolderName();
+
+    /// <summary>
+    /// Gets the assemblies that the assemblies of the framework were compiled against, besides those of the dependencies, which are not packed: for a package that was compiled from its project
+    /// before a build, those of the projects of the repository that it references, which are not built yet, so that the types of its API that come from them are known.
+    /// They are looked for before the assemblies of the dependencies.
+    /// </summary>
+    public ValueArray<PackageAssembly> ReferencedAssemblies { get; init; } = ValueArray<PackageAssembly>.Empty;
 }

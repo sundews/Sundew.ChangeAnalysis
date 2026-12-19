@@ -85,10 +85,13 @@ internal sealed class PackageAssemblyLoader
             return loadedFramework;
         }
 
-        var packageAssemblies = this.package.Frameworks.First(x => x.Framework == framework).Assemblies;
+        var packageFramework = this.package.Frameworks.First(x => x.Framework == framework);
+        var packageAssemblies = packageFramework.Assemblies;
         var ownNames = new HashSet<string>(packageAssemblies.Select(x => x.Name), StringComparer.OrdinalIgnoreCase);
         var dependencyAssemblyNames = new Dictionary<string, ISet<string>>(StringComparer.OrdinalIgnoreCase);
-        var dependencyAssemblies = new Dictionary<string, PackageAssembly>(StringComparer.OrdinalIgnoreCase);
+
+        // The assemblies that the package was compiled against come first, such as those of the projects that a package that was compiled from its project references.
+        var dependencyAssemblies = packageFramework.ReferencedAssemblies.GroupBy(x => x.Name, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.First(), StringComparer.OrdinalIgnoreCase);
         var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { this.package.Id };
         var queue = new Queue<Package>();
         foreach (var dependency in GetDependencies(this.package, framework).Where(x => x.Kind == PackageDependencyKind.Package))

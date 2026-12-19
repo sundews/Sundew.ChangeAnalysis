@@ -19,7 +19,7 @@ using Sundew.ChangeAnalysis.Changes;
 /// <summary>
 /// A copy of the files of the repository as they were at the base of the changes, in a temporary folder that is deleted with it, for MSBuild to evaluate the projects at the base.
 /// The copy is evaluated with the SDK that the repository chooses now: its global.json files replace those of the base, and the files above the repository that MSBuild and the SDK
-/// look for are copied above the copy as well, so that the two sides differ by their own files only.
+/// look for, and the NuGet.Config files above it that NuGet reads, are copied as many folders above the copy as they are above the repository, so that the two sides differ by their own files only.
 /// </summary>
 internal sealed class BaseTree : IDisposable
 {
@@ -27,6 +27,9 @@ internal sealed class BaseTree : IDisposable
     private const string SolutionExtension = ".sln";
     private const string XmlSolutionExtension = ".slnx";
     private static readonly string[] AncestorFileNames = ["Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", GlobalJsonFileName];
+
+    // NuGet reads the first of these that a folder has, in this order, on a file system that tells the case of names apart.
+    private static readonly string[] NuGetConfigFileNames = ["nuget.config", "NuGet.config", "NuGet.Config"];
     private static readonly string[] OutputDirectoryNames = ["bin", "obj"];
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
@@ -60,10 +63,22 @@ internal sealed class BaseTree : IDisposable
     /// <returns>The copy, or why it could not be written.</returns>
     public static async Task<R<BaseTree, string>> WriteAsync(ITreeSource treeSource, ChangeBase changeBase, string description, string rootDirectory, CancellationToken cancellationToken)
     {
-        // The copy has the name of the repository, in a folder of its own, above which the files that MSBuild looks for above the repository are copied.
+        // The copy has the name of the repository, in a folder of its own, above which the files that MSBuild, the SDK and NuGet look for above the repository are copied, each as many folders
+        // above the copy as it is above the repository, so that NuGet merges the NuGet.Config files in the same order. The folders between have the names of those above the repository.
         var container = Path.Combine(Path.GetTempPath(), "Sundew.ChangeAnalysis.Versioning", Guid.NewGuid().ToString("N"));
-        var name = Path.GetFileName(Path.TrimEndingDirectorySeparator(rootDirectory));
-        var tree = new BaseTree(container, Path.Combine(container, name.Length == 0 ? "repository" : name));
+        var root = Path.TrimEndingDirectorySeparator(rootDirectory);
+        var name = Path.GetFileName(root);
+        var ancestorFiles = FindAncestorFiles(root);
+        var folders = new List<string> { name.Length == 0 ? "repository" : name };
+        var ancestor = root;
+        var levels = ancestorFiles.Select(x => x.Level).DefaultIfEmpty(1).Max();
+        for (var level = 1; level < levels; level++)
+        {
+            ancestor = Path.GetDirectoryName(ancestor)!;
+            folders.Insert(0, Path.GetFileName(ancestor));
+        }
+
+        var tree = new BaseTree(container, Path.Combine([container, .. folders]));
         try
         {
             var result = await treeSource.WriteTreeAsync(changeBase, tree.Directory, cancellationToken).ConfigureAwait(false);
@@ -74,7 +89,7 @@ internal sealed class BaseTree : IDisposable
             }
 
             tree.ReplaceGlobalJsonFiles(rootDirectory, description);
-            tree.CopyAncestorFiles(rootDirectory, description);
+            tree.CopyAncestorFiles(ancestorFiles, root, description);
             if (File.Exists(Path.Combine(rootDirectory, ".gitmodules")))
             {
                 tree.notes.Add($"The repository has submodules, whose files the copy of {description} does not have, so a project in a submodule, or what a project imports from one, is not evaluated at the base.");
@@ -123,6 +138,23 @@ internal sealed class BaseTree : IDisposable
 
         this.notes.Add($"{shownPath} was not there at {description}, so the projects at the base are those of it that were there then, by their paths: which other projects the base packed is not known, and none of them is counted as removed.");
         return null;
+    }
+
+    /// <summary>
+    /// Gets the directory in the copy of a directory of the repository, or the nearest one above it that the base had, and the root of the copy at the latest.
+    /// </summary>
+    /// <param name="relativeDirectory">The directory relative to the root of the repository.</param>
+    /// <returns>The full path of the directory in the copy.</returns>
+    public string GetNearestDirectory(string relativeDirectory)
+    {
+        var root = Path.GetFullPath(this.Directory);
+        var directory = Path.GetFullPath(Path.Combine(root, relativeDirectory));
+        while (directory.Length > root.Length && !System.IO.Directory.Exists(directory))
+        {
+            directory = Path.GetDirectoryName(directory) ?? root;
+        }
+
+        return directory.Length < root.Length || !directory.StartsWith(root, StringComparison.OrdinalIgnoreCase) ? root : directory;
     }
 
     /// <inheritdoc/>
@@ -189,6 +221,64 @@ internal sealed class BaseTree : IDisposable
         return files;
     }
 
+    private static List<(int Level, string Path)> FindAncestorFiles(string rootDirectory)
+    {
+        // MSBuild and the SDK take the nearest of each file above a project, which the root of the repository stops when it has one, while NuGet reads every NuGet.Config file above the project.
+        var files = new List<(int Level, string Path)>();
+        var fileNames = AncestorFileNames.Where(x => !File.Exists(Path.Combine(rootDirectory, x))).ToList();
+        var level = 0;
+        for (var directory = Path.GetDirectoryName(rootDirectory); directory != null; directory = Path.GetDirectoryName(directory))
+        {
+            level++;
+            foreach (var fileName in fileNames.ToList())
+            {
+                var path = Path.Combine(directory, fileName);
+                if (File.Exists(path))
+                {
+                    files.Add((level, path));
+                    fileNames.Remove(fileName);
+                }
+            }
+
+            if (FindNuGetConfig(directory) is { } configPath)
+            {
+                files.Add((level, configPath));
+            }
+        }
+
+        return files;
+    }
+
+    private static string? FindNuGetConfig(string directory)
+    {
+        foreach (var fileName in NuGetConfigFileNames)
+        {
+            var path = Path.Combine(directory, fileName);
+            if (!File.Exists(path))
+            {
+                continue;
+            }
+
+            try
+            {
+                // On a file system that ignores the case of names, the file is found by any of them, and keeps its own in the copy.
+                return System.IO.Directory.EnumerateFiles(directory, fileName).FirstOrDefault() ?? path;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return path;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsAbove(string directory, string path)
+    {
+        var relativePath = Path.GetRelativePath(directory, path);
+        return relativePath != ".." && !relativePath.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !Path.IsPathRooted(relativePath);
+    }
+
     private void ReplaceGlobalJsonFiles(string rootDirectory, string description)
     {
         // The SDK that a global.json of the base chose may not be installed, and another SDK evaluates projects differently, so the base is evaluated with the global.json files of now.
@@ -225,32 +315,38 @@ internal sealed class BaseTree : IDisposable
         }
     }
 
-    private void CopyAncestorFiles(string rootDirectory, string description)
+    private void CopyAncestorFiles(IReadOnlyList<(int Level, string Path)> files, string rootDirectory, string description)
     {
-        // MSBuild and the SDK look for these files in the folders above a project, so the nearest one above the repository is above the copy as well, when the root of the repository has none.
-        var copied = new List<string>();
-        foreach (var fileName in AncestorFileNames)
+        foreach (var (level, path) in files)
         {
-            if (File.Exists(Path.Combine(rootDirectory, fileName)))
+            var directory = this.Directory;
+            for (var index = 0; index < level; index++)
             {
-                continue;
+                directory = Path.GetDirectoryName(directory)!;
             }
 
-            for (var directory = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(rootDirectory)); directory != null; directory = Path.GetDirectoryName(directory))
+            System.IO.Directory.CreateDirectory(directory);
+            File.Copy(path, Path.Combine(directory, Path.GetFileName(path)), true);
+        }
+
+        if (files.Count > 0)
+        {
+            this.notes.Add($"The copy of {description} is evaluated and restored with the files above the repository that MSBuild, the SDK and NuGet find for it as well, copied as far above the copy: {string.Join(", ", files.Select(x => x.Path))}. What they import or name by a relative path is not copied.");
+        }
+
+        // NuGet reads the NuGet.Config files above the temporary folder of the copy as well, which a restore of the repository does not read, unless they are above the repository too.
+        var aboveContainer = new List<string>();
+        for (var directory = Path.GetDirectoryName(this.container); directory != null; directory = Path.GetDirectoryName(directory))
+        {
+            if (FindNuGetConfig(directory) is { } configPath && !IsAbove(directory, rootDirectory))
             {
-                var path = Path.Combine(directory, fileName);
-                if (File.Exists(path))
-                {
-                    File.Copy(path, Path.Combine(this.container, fileName), true);
-                    copied.Add(path);
-                    break;
-                }
+                aboveContainer.Add(configPath);
             }
         }
 
-        if (copied.Count > 0)
+        if (aboveContainer.Count > 0)
         {
-            this.notes.Add($"The copy of {description} is evaluated with the files above the repository that MSBuild finds for it as well, copied above the copy: {string.Join(", ", copied)}. What they import by a relative path is not copied.");
+            this.notes.Add($"The copy of {description} is restored with the NuGet.Config files above its temporary folder as well, which a restore of the repository does not read: {string.Join(", ", aboveContainer)}.");
         }
     }
 }

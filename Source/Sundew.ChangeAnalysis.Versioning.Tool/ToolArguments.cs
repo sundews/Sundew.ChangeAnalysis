@@ -10,6 +10,7 @@ namespace Sundew.ChangeAnalysis.Versioning.Tool;
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using NuGet.Versioning;
 using Sundew.Base;
 using Sundew.ChangeAnalysis.Git;
 using Sundew.ChangeAnalysis.ToolHost;
@@ -25,9 +26,12 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// <param name="PluginPaths">The paths of the plugin assemblies and of the directories whose assemblies are plugins.</param>
 /// <param name="VersionsBelowOne">What a version below 1.0 needs.</param>
 /// <param name="ResultFilePath">The path of the file the result is written to, or <c>null</c> to write no file.</param>
-/// <param name="Base">What the packages are compared with when no baseline is given, or <c>null</c> for the packages of the release when the base of the changes has a version in its name, and its sources otherwise.</param>
+/// <param name="Base">What the packages are compared with when no baseline is given, or <c>null</c> for the packages of the release when the base of the changes has a version in its name, and its sources otherwise.
+/// For a prediction, what the public API is compared with: the packages of the release, or <c>null</c> for them, or the projects at the base compiled in the same way.</param>
 /// <param name="ProjectsPath">The projects of the repository that MSBuild evaluates: a solution (.slnx or .sln), a project file, or a folder; or <c>null</c> when they are not evaluated.
 /// Without <see cref="PackagesPath"/>, the bump is predicted from them before the build; with it, they tell which packages were removed.</param>
+/// <param name="BaseVersion">The version that the base of the changes was released as, which replaces the version in its name, such as for a base that a commit names; or <c>null</c> for the version in its name.</param>
+/// <param name="MaxBump">The highest bump that the changes may need, such as a patch bump for a hotfix, above which the run fails after it has written its result; or <c>null</c> for no maximum.</param>
 internal sealed record ToolArguments(
     string? PackagesPath,
     string? BaselinePath,
@@ -37,7 +41,9 @@ internal sealed record ToolArguments(
     VersionsBelowOne VersionsBelowOne,
     string? ResultFilePath,
     BaseKind? Base = null,
-    string? ProjectsPath = null)
+    string? ProjectsPath = null,
+    NuGetVersion? BaseVersion = null,
+    ChangeLevel? MaxBump = null)
 {
     /// <summary>
     /// The description of the arguments.
@@ -53,8 +59,10 @@ internal sealed record ToolArguments(
         what changed without changing the API, through the debug information of the packages (a .snupkg beside each .nupkg, or embedded): a changed
         declaration is a patch change, and a change of comments or formatting, or of files that no package ships, is none.
         What a package has besides its API, such as the command line of a tool, is not compared.
-        With --projects and without --packages, the bump is predicted before the build: MSBuild evaluates the projects as they are and as they were at the
-        base of --since, without restoring or building them, and what they would pack is compared, without the public API, which the build tells.
+        With --projects and without --packages, the bump is predicted before the build: the projects must be restored; MSBuild evaluates them as they
+        are and as they were at the base of --since, and what they would pack is compared; MSBuild gives the compiler arguments without compiling, the
+        assemblies are compiled in memory with their source generators, and their public API is compared with the packages of the release of --since,
+        or, with --base sources, with the projects at the base of --since compiled in the same way.
         A package that was packed at the base and is not anymore was removed, which is a major change (MA51).
 
           --packages <path>             The packages to compare: a .nupkg file, a folder of .nupkg files, or the folder of an extracted package.
@@ -77,14 +85,22 @@ internal sealed record ToolArguments(
                                         name of the base. sources: the sources as they were at the base, compiled again from what the debug information
                                         of the build records, for a pull request or a repository without a release; the frameworks, dependencies and
                                         files of the packages are then not compared. Default: release when the base has a version, sources otherwise.
+                                        With --projects and without --packages, what the public API is compared with. release, the default: the
+                                        packages of the release. sources: the projects at the base, which are restored in their temporary folder and
+                                        compiled in memory as the projects are, so that no package of the release is needed.
+          --base-version <version>      The version that the base of --since was released as, which replaces the version in its name, for a base whose
+                                        name has none, such as commit:<sha> of the release. A blank value is the same as none.
           --plugins <paths>             Plugin assemblies, or directories whose assemblies are read, separated by ';'. Can be given more than once.
                                         Nothing else is loaded as a plugin. git is part of the tool.
           --below-one <mode>            What a version below 1.0 needs, by the version of the package. shifted, the default: one level less, so that a
                                         major change needs a minor bump. strict: the same as from 1.0.
+          --max-bump <bump>             The highest bump that the changes may need: none, patch, minor or major, such as patch for a hotfix. A bump above
+                                        it is written and reported as usual, and then the run fails with an error that names the findings that raised it.
+                                        A blank value sets no maximum and allows any bump, unlike none, which allows no bump.
           --result <file>               Also writes the result to this file as JSON: the bump, and the level and the findings of each package with their
                                         files and lines.
 
-        Exit code: 0 when the comparison ran, and 1 when it could not run.
+        Exit code: 0 when the comparison ran, 1 when it could not run, and 2 when the changes need a bump above --max-bump.
         """;
 
     /// <summary>
@@ -101,6 +117,8 @@ internal sealed record ToolArguments(
     private const string ResultOption = "--result";
     private const string BaseOption = "--base";
     private const string ProjectsOption = "--projects";
+    private const string BaseVersionOption = "--base-version";
+    private const string MaxBumpOption = "--max-bump";
     private const char PathSeparator = ';';
 
     /// <summary>
@@ -134,10 +152,12 @@ internal sealed record ToolArguments(
         string? resultFilePath = null;
         BaseKind? baseKind = null;
         string? projectsPath = null;
+        NuGetVersion? baseVersion = null;
+        ChangeLevel? maxBump = null;
         for (var index = 0; index < arguments.Count; index++)
         {
             var option = arguments[index];
-            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption or ProjectsOption))
+            if (option is not (PackagesOption or BaselineOption or SinceOption or RepositoryOption or PluginsOption or BelowOneOption or ResultOption or BaseOption or ProjectsOption or BaseVersionOption or MaxBumpOption))
             {
                 return R.Error($"The option '{option}' is not known.");
             }
@@ -183,6 +203,36 @@ internal sealed record ToolArguments(
 
                     baseKind = parsedBaseKind;
                     break;
+                case BaseVersionOption:
+                    // A pipeline passes the output of an earlier step, which is empty when there is no release, and a shell may pass empty quotes as they are written.
+                    if (IsBlank(value))
+                    {
+                        baseVersion = null;
+                        break;
+                    }
+
+                    if (!NuGetVersion.TryParse(value.Trim(), out var parsedBaseVersion))
+                    {
+                        return R.Error($"The value '{value}' of '{BaseVersionOption}' is not a version.");
+                    }
+
+                    baseVersion = parsedBaseVersion;
+                    break;
+                case MaxBumpOption:
+                    // As for --base-version, a pipeline passes a blank value when there is no maximum, such as for a run that is no hotfix.
+                    if (IsBlank(value))
+                    {
+                        maxBump = null;
+                        break;
+                    }
+
+                    if (ParseBump(value.Trim()) is not { } parsedMaxBump)
+                    {
+                        return R.Error($"The value '{value}' of '{MaxBumpOption}' is not a bump: none, patch, minor or major.");
+                    }
+
+                    maxBump = parsedMaxBump;
+                    break;
                 default:
                     resultFilePath = value;
                     break;
@@ -194,9 +244,10 @@ internal sealed record ToolArguments(
             return R.Error($"At least one of the options '{PackagesOption}' and '{ProjectsOption}' is required.");
         }
 
-        if (packagesPath == null && (baselinePath != null || baseKind != null))
+        // A prediction compares the projects with the projects at the base of the changes, and the public API with the packages of the release or with the projects at the base compiled as well.
+        if (packagesPath == null && baselinePath != null)
         {
-            return R.Error($"The option '{(baselinePath != null ? BaselineOption : BaseOption)}' cannot be given with '{ProjectsOption}' without '{PackagesOption}': the projects are compared with the projects at the base of '{SinceOption}'.");
+            return R.Error($"The option '{BaselineOption}' cannot be given with '{ProjectsOption}' without '{PackagesOption}': the projects are compared with the projects at the base of '{SinceOption}'.");
         }
 
         if (baseKind != null && baselinePath != null)
@@ -204,6 +255,40 @@ internal sealed record ToolArguments(
             return R.Error($"The options '{BaseOption}' and '{BaselineOption}' cannot be given together: a baseline is what the packages are compared with.");
         }
 
-        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), versionsBelowOne, resultFilePath, baseKind, projectsPath));
+        if (baseVersion != null && baselinePath != null)
+        {
+            return R.Error($"The options '{BaseVersionOption}' and '{BaselineOption}' cannot be given together: the packages of a baseline have their own versions.");
+        }
+
+        return R.Success(new ToolArguments(packagesPath, baselinePath, since, repositoryPath ?? Environment.CurrentDirectory, pluginPaths.ToImmutable(), versionsBelowOne, resultFilePath, baseKind, projectsPath, baseVersion, maxBump));
+    }
+
+    /// <summary>
+    /// Gets a value indicating whether the changes may need a bump: whether it is at most <see cref="MaxBump"/>, which any bump is when there is no maximum.
+    /// </summary>
+    /// <param name="bump">The bump that the changes need.</param>
+    /// <returns><c>true</c> when the bump is allowed.</returns>
+    public bool IsBumpAllowed(ChangeLevel bump)
+    {
+        return this.MaxBump is not { } maxBump || bump <= maxBump;
+    }
+
+    private static bool IsBlank(string value)
+    {
+        // A shell may pass empty quotes as they are written.
+        return value.Trim() is "" or "\"\"" or "''";
+    }
+
+    private static ChangeLevel? ParseBump(string value)
+    {
+        // The names of the bumps only: a number or several names joined by a comma, which an enum would take, are no bump.
+        return value.ToLowerInvariant() switch
+        {
+            "none" => ChangeLevel.None,
+            "patch" => ChangeLevel.Patch,
+            "minor" => ChangeLevel.Minor,
+            "major" => ChangeLevel.Major,
+            _ => null,
+        };
     }
 }
