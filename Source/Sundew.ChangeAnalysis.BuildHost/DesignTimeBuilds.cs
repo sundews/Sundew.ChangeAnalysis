@@ -24,15 +24,19 @@ using Microsoft.Build.Execution;
 internal sealed class DesignTimeBuilds
 {
     /// <summary>
-    /// The global property that holds the file that sva imports before Microsoft.Common.CurrentVersion.targets.
+    /// The global property that holds the file that sva imports in Microsoft.Common.props, which puts sva's files in front of those that a project and its packages import before the targets.
     /// </summary>
-    public const string CustomBeforeMicrosoftCommonTargets = "CustomBeforeMicrosoftCommonTargets";
+    public const string CustomBeforeMicrosoftCommonProps = "CustomBeforeMicrosoftCommonProps";
 
     /// <summary>
     /// The global property that holds the file that the project itself imports there, which sva's file imports in turn.
     /// </summary>
-    public const string ChainedCustomBeforeMicrosoftCommonTargets = "SvaChainedCustomBeforeMicrosoftCommonTargets";
+    public const string ChainedCustomBeforeMicrosoftCommonProps = "SvaChainedCustomBeforeMicrosoftCommonProps";
 
+    // What the project sets without the files of sva, which are set already when its content is evaluated, so that a condition that there is no such file does not hold.
+    private const string EvaluatedProject = "SvaEvaluatedProject";
+    private const string EvaluatedCustomBeforeMicrosoftCommonTargets = "SvaEvaluatedCustomBeforeMicrosoftCommonTargets";
+    private const string EvaluatedCustomBeforeLanguageTargets = "SvaEvaluatedCustomBeforeLanguageTargets";
     private const string CSharp = "C#";
     private const string TargetFrameworkProperty = "TargetFramework";
     private const string ProjectDirectoryProperty = "MSBuildProjectDirectory";
@@ -73,8 +77,8 @@ internal sealed class DesignTimeBuilds
     {
         // The project as a whole, with what a restore wrote, and without the file of sva, so that the file that the project imports itself is seen.
         var outerProperties = new Dictionary<string, string>(request.GlobalProperties, StringComparer.OrdinalIgnoreCase);
-        outerProperties.Remove(CustomBeforeMicrosoftCommonTargets);
-        outerProperties.Remove(ChainedCustomBeforeMicrosoftCommonTargets);
+        outerProperties.Remove(CustomBeforeMicrosoftCommonProps);
+        outerProperties.Remove(ChainedCustomBeforeMicrosoftCommonProps);
         ProjectInstance outer;
         try
         {
@@ -93,7 +97,13 @@ internal sealed class DesignTimeBuilds
             return new Protocol.DesignTimeBuildResponse(assetsFile, false, [], [], language);
         }
 
-        var chainedTargets = GetValue(outer, CustomBeforeMicrosoftCommonTargets) ?? string.Empty;
+        var hostProperties = new Dictionary<string, string>
+        {
+            [ChainedCustomBeforeMicrosoftCommonProps] = GetValue(outer, CustomBeforeMicrosoftCommonProps) ?? string.Empty,
+            [EvaluatedProject] = outer.FullPath,
+            [EvaluatedCustomBeforeMicrosoftCommonTargets] = GetValue(outer, "CustomBeforeMicrosoftCommonTargets") ?? string.Empty,
+            [EvaluatedCustomBeforeLanguageTargets] = GetValue(outer, language == CSharp ? "CustomBeforeMicrosoftCSharpTargets" : "CustomBeforeMicrosoftVisualBasicTargets") ?? string.Empty,
+        };
         var targetFrameworks = (GetValue(outer, "TargetFrameworks") ?? GetValue(outer, TargetFrameworkProperty) ?? string.Empty)
             .Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -102,7 +112,7 @@ internal sealed class DesignTimeBuilds
         {
             // Only C# is compiled. A project of another language, such as VB or F#, gives no arguments of the C# compiler: it is evaluated for the assembly that a build writes,
             // which tells a project that references it, and that is not compiled either.
-            var evaluated = targetFrameworks.Select(x => this.Evaluate(request, x, chainedTargets, outer.Directory)).ToArray();
+            var evaluated = targetFrameworks.Select(x => this.Evaluate(request, x, hostProperties, outer.Directory)).ToArray();
             return new Protocol.DesignTimeBuildResponse(assetsFile, true, evaluated, [], language);
         }
 
@@ -124,8 +134,12 @@ internal sealed class DesignTimeBuilds
             var properties = new Dictionary<string, string?>(request.GlobalProperties!, StringComparer.OrdinalIgnoreCase)
             {
                 [TargetFrameworkProperty] = targetFramework,
-                [ChainedCustomBeforeMicrosoftCommonTargets] = chainedTargets,
             };
+            foreach (var (name, value) in hostProperties)
+            {
+                properties[name] = value;
+            }
+
             var data = new BuildRequestData(request.ProjectFilePath, properties, null, CompileTargets, null, BuildRequestDataFlags.ProvideSubsetOfStateAfterBuild, requestedState);
             builds.Add(this.BuildAsync(data, targetFramework, outer.Directory));
         }
@@ -192,13 +206,17 @@ internal sealed class DesignTimeBuilds
             packageReferences);
     }
 
-    private Protocol.DesignTimeTargetResult Evaluate(Protocol.DesignTimeBuildRequest request, string targetFramework, string chainedTargets, string projectDirectory)
+    private Protocol.DesignTimeTargetResult Evaluate(Protocol.DesignTimeBuildRequest request, string targetFramework, IReadOnlyDictionary<string, string> hostProperties, string projectDirectory)
     {
         var properties = new Dictionary<string, string>(request.GlobalProperties, StringComparer.OrdinalIgnoreCase)
         {
             [TargetFrameworkProperty] = targetFramework,
-            [ChainedCustomBeforeMicrosoftCommonTargets] = chainedTargets,
         };
+        foreach (var (name, value) in hostProperties)
+        {
+            properties[name] = value;
+        }
+
         try
         {
             var instance = ProjectInstance.FromFile(request.ProjectFilePath, new ProjectOptions { GlobalProperties = properties, ProjectCollection = this.collection, EvaluationContext = this.evaluationContext });

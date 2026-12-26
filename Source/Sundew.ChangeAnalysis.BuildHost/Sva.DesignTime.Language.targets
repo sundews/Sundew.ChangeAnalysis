@@ -1,0 +1,16 @@
+<Project>
+  <!--
+    Imported before the targets of C# and Visual Basic, see Sva.DesignTime.props, which is after the content of the project.
+    A project that sets CustomBeforeMicrosoftCommonTargets in its own file replaces the one of sva, which is put in front of it again here.
+  -->
+  <PropertyGroup>
+    <_SvaChainedLanguageTargets>$(SvaChainedCustomBeforeMicrosoftCSharpTargets)</_SvaChainedLanguageTargets>
+    <_SvaChainedLanguageTargets Condition="'$(MSBuildProjectExtension)' == '.vbproj'">$(SvaChainedCustomBeforeMicrosoftVisualBasicTargets)</_SvaChainedLanguageTargets>
+  </PropertyGroup>
+  <Import Project="$(_SvaChainedLanguageTargets)" Condition="'$(_SvaChainedLanguageTargets)' != '' and Exists('$(_SvaChainedLanguageTargets)')" />
+  <Import Project="$(SvaEvaluatedCustomBeforeLanguageTargets)" Condition="'$(SvaEvaluatedProject)' == '$(MSBuildProjectFullPath)' and '$(SvaEvaluatedCustomBeforeLanguageTargets)' != '' and '$(SvaEvaluatedCustomBeforeLanguageTargets)' != '$(_SvaChainedLanguageTargets)' and Exists('$(SvaEvaluatedCustomBeforeLanguageTargets)')" />
+  <PropertyGroup Condition="'$(CustomBeforeMicrosoftCommonTargets)' != '$(SvaBeforeCommonTargets)'">
+    <SvaChainedCustomBeforeMicrosoftCommonTargets>$(CustomBeforeMicrosoftCommonTargets)</SvaChainedCustomBeforeMicrosoftCommonTargets>
+    <CustomBeforeMicrosoftCommonTargets>$(SvaBeforeCommonTargets)</CustomBeforeMicrosoftCommonTargets>
+  </PropertyGroup>
+</Project>

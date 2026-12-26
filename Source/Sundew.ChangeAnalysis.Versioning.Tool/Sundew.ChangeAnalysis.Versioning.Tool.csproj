@@ -41,7 +41,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Include="$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.dll;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.deps.json;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.runtimeconfig.json;$(BuildHostOutputPath)Microsoft.Build.Locator.dll;$(BuildHostOutputPath)Sva.DesignTime.targets"
+    <None Include="$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.dll;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.deps.json;$(BuildHostOutputPath)Sundew.ChangeAnalysis.BuildHost.runtimeconfig.json;$(BuildHostOutputPath)Microsoft.Build.Locator.dll;$(BuildHostOutputPath)Sva.DesignTime.props;$(BuildHostOutputPath)Sva.DesignTime.targets;$(BuildHostOutputPath)Sva.DesignTime.Language.targets"
           Link="BuildHost\%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest"
           CopyToPublishDirectory="PreserveNewest"
@@ -55,7 +55,7 @@
       <ForeignBuildHostFile Remove="@(ForeignBuildHostFile)" Condition="!Exists('%(FullPath)')" />
     </ItemGroup>
     <Error Condition="'@(ForeignBuildHostFile)' != ''" Text="The build host must not ship @(ForeignBuildHostFile), which MSBuild of the SDK provides." />
-    <Error Condition="!Exists('$(PublishDir)BuildHost\Sundew.ChangeAnalysis.BuildHost.dll') or !Exists('$(PublishDir)BuildHost\Sva.DesignTime.targets')" Text="The build host is missing from $(PublishDir)BuildHost." />
+    <Error Condition="!Exists('$(PublishDir)BuildHost\Sundew.ChangeAnalysis.BuildHost.dll') or !Exists('$(PublishDir)BuildHost\Sva.DesignTime.props') or !Exists('$(PublishDir)BuildHost\Sva.DesignTime.targets') or !Exists('$(PublishDir)BuildHost\Sva.DesignTime.Language.targets')" Text="The build host is missing from $(PublishDir)BuildHost." />
   </Target>
 
 </Project>

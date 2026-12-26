@@ -63,7 +63,7 @@ public static class SourceComparer
         var notes = packages.ToDictionary(x => x.Id, _ => new List<string>(), StringComparer.OrdinalIgnoreCase);
         foreach (var assembly in assemblies.Where(x => !x.HasDebugInformation))
         {
-            notes[assembly.Package.Id].Add(assembly.ProjectDirectory == null
+            notes[assembly.Package.Id].Add(assembly.ProjectFilePaths.Count == 0
                 ? $"{assembly.Package} has no debug information for {assembly.FileName}, and its project file is not found, so a change of its sources that leaves its API as it is is not seen."
                 : $"{assembly.Package} has no debug information for {assembly.FileName}, so its source files are taken to be those in the directory of its project, read without the preprocessor symbols of the build.");
         }
@@ -101,7 +101,7 @@ public static class SourceComparer
 
             // A directory whose files an assembly was compiled from changed as a whole, such as a submodule whose commit changed, and what changed in it is not known.
             var directoryOwners = paths.Any(x => !Path.HasExtension(x) || Directory.Exists(x))
-                ? assemblies.Where(x => paths.Any(path => x.Documents.Any(document => IsInDirectory(document, path) && !PathComparer.Equals(document, path)) || (x.ProjectFilePath != null && IsInDirectory(x.ProjectFilePath, path)))).ToList()
+                ? assemblies.Where(x => paths.Any(path => x.Documents.Any(document => IsInDirectory(document, path) && !PathComparer.Equals(document, path)) || x.ProjectFilePaths.Any(projectFilePath => IsInDirectory(projectFilePath, path)))).ToList()
                 : [];
             if (directoryOwners.Count > 0)
             {
@@ -114,7 +114,7 @@ public static class SourceComparer
                 continue;
             }
 
-            var projectOwners = assemblies.Where(x => x.ProjectFilePath != null && paths.Any(path => PathComparer.Equals(path, x.ProjectFilePath))).ToList();
+            var projectOwners = assemblies.Where(x => paths.Any(path => x.ProjectFilePaths.Contains(path, PathComparer))).ToList();
             var (buildFileOwners, isImported) = projectOwners.Count == 0 && paths.Any(IsBuildFile) ? GetBuildFileOwners(assemblies, paths, root, changedProjectPaths) : ([], false);
             if (projectOwners.Count > 0 || buildFileOwners.Count > 0)
             {
@@ -484,7 +484,7 @@ public static class SourceComparer
         // One in a directory without projects, such as eng/Versions.props, is imported by path, and which projects import it takes reading them as MSBuild does, so it is taken to be for all of them.
         // A project is one of any language, and one that the change deleted was there as well.
         var directories = paths.Select(x => Path.GetDirectoryName(x)!).ToList();
-        var owners = assemblies.Where(x => x.ProjectDirectory != null && directories.Any(directory => IsInDirectory(x.ProjectDirectory, directory))).ToList();
+        var owners = assemblies.Where(x => x.ProjectDirectories.Any(projectDirectory => directories.Any(directory => IsInDirectory(projectDirectory, directory)))).ToList();
         if (owners.Count > 0
             || assemblies.Any(x => paths.Any(x.IsInProject))
             || directories.Any(x => !IsInDirectory(x, root) || changedProjectPaths.Any(path => IsInDirectory(path, x)) || HasProjectBelow(x) || HasProjectAbove(x, root)))
@@ -492,7 +492,7 @@ public static class SourceComparer
             return (owners, false);
         }
 
-        return (assemblies.Where(x => x.ProjectFilePath != null).ToList(), true);
+        return (assemblies.Where(x => x.ProjectFilePaths.Count > 0).ToList(), true);
     }
 
     private static bool HasProjectBelow(string directory)
@@ -790,7 +790,7 @@ public static class SourceComparer
     {
         // A package is new when every one of its assemblies is. An assembly whose project is found is new when its project is not from the base,
         // and only one whose project is not found falls back to every source file that its debug information names having been added.
-        return assemblies.Count > 0 && assemblies.All(x => x.ProjectFilePath != null
+        return assemblies.Count > 0 && assemblies.All(x => x.ProjectFilePaths.Count > 0
             ? !IsProjectFromBase(x, addedPaths, basePaths)
             : x.Documents.Where(document => GetRelativePath(root, document) is { } relativePath && !IsOutput(relativePath)).ToList() is { Count: > 0 } documents && documents.All(addedPaths.Contains));
     }
@@ -799,15 +799,14 @@ public static class SourceComparer
     {
         // A project is from the base when its project file was not added, or when a file in its directory was there at the base or came from a file that was,
         // which a project that was moved, with a project file rewritten so much that git sees it as deleted and added, has.
-        return assembly.ProjectFilePath != null && (!addedPaths.Contains(assembly.ProjectFilePath) || basePaths.Any(path => IsInDirectory(path, assembly.ProjectDirectory!)));
+        return assembly.ProjectFilePaths.Any(projectFilePath => !addedPaths.Contains(projectFilePath) || basePaths.Any(path => IsInDirectory(path, Path.GetDirectoryName(projectFilePath)!)));
     }
 
     private static ValueArray<string> GetProjectFilePaths(Package package, List<ShippedAssembly> assemblies)
     {
         // The project of the assembly with the name of the package, which is the one that packs it, comes first.
         return assemblies
-            .Select(x => x.ProjectFilePath)
-            .OfType<string>()
+            .SelectMany(x => x.ProjectFilePaths)
             .Distinct(PathComparer)
             .OrderBy(x => string.Equals(Path.GetFileNameWithoutExtension(x), package.Id, StringComparison.OrdinalIgnoreCase) ? 0 : 1)
             .ThenBy(x => x, StringComparer.Ordinal)
@@ -824,10 +823,17 @@ public static class SourceComparer
             var frameworks = debugInformation.Count > 0
                 ? debugInformation.Select(x => (x.Framework, x.DebugInformation.GetParseOptions())).ToList()
                 : package.Frameworks.Where(x => x.Assemblies.Any(assembly => string.Equals(assembly.Name, name, StringComparison.OrdinalIgnoreCase))).Select(x => (x.Framework, DefaultParseOptions)).ToList();
-            var projectFilePath = debugInformation.Select(x => x.ProjectFilePath).FirstOrDefault(x => x != null) ?? BuildOutputReader.FindProjectFile(root, name) ?? FindProjectFile(documents, root);
+
+            // Several projects can build an assembly of one name for one package, such as a .NET tool with a project for each version of .NET.
+            var projectFilePaths = debugInformation.Select(x => x.ProjectFilePath).OfType<string>().Distinct(PathComparer).ToList();
+            if (projectFilePaths.Count == 0 && (BuildOutputReader.FindProjectFile(root, name) ?? FindProjectFile(documents, root)) is { } projectFilePath)
+            {
+                projectFilePaths.Add(projectFilePath);
+            }
+
             var fileName = debugInformation.FirstOrDefault()?.FileName ?? package.Frameworks.SelectMany(x => x.Assemblies).First(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).FileName;
             var isBroughtByTool = debugInformation.Count > 0 && debugInformation.All(x => x.IsTool && !x.IsToolEntryPoint);
-            yield return new ShippedAssembly(package, fileName, documents, frameworks, projectFilePath, debugInformation.Count > 0)
+            yield return new ShippedAssembly(package, fileName, documents, frameworks, projectFilePaths, debugInformation.Count > 0)
             {
                 IsBroughtByTool = isBroughtByTool,
                 IsTool = debugInformation.Any(x => x.IsTool),
@@ -862,7 +868,7 @@ public static class SourceComparer
         return null;
     }
 
-    private sealed class ShippedAssembly(Package package, string fileName, HashSet<string> documents, List<(NuGetFramework Framework, CSharpParseOptions ParseOptions)> frameworks, string? projectFilePath, bool hasDebugInformation)
+    private sealed class ShippedAssembly(Package package, string fileName, HashSet<string> documents, List<(NuGetFramework Framework, CSharpParseOptions ParseOptions)> frameworks, IReadOnlyList<string> projectFilePaths, bool hasDebugInformation)
     {
         public Package Package { get; } = package;
 
@@ -874,9 +880,9 @@ public static class SourceComparer
 
         public ValueArray<string> FrameworkNames { get; } = frameworks.Select(x => x.Framework.GetShortFolderName()).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToValueArray();
 
-        public string? ProjectFilePath { get; } = projectFilePath;
+        public IReadOnlyList<string> ProjectFilePaths { get; } = projectFilePaths;
 
-        public string? ProjectDirectory { get; } = projectFilePath == null ? null : Path.GetDirectoryName(projectFilePath);
+        public IReadOnlyList<string> ProjectDirectories { get; } = projectFilePaths.Select(x => Path.GetDirectoryName(x)!).ToList();
 
         public bool HasDebugInformation { get; } = hasDebugInformation;
 
@@ -888,19 +894,24 @@ public static class SourceComparer
 
         public bool IsInProject(string path)
         {
+            return this.ProjectDirectories.Any(x => IsInProject(path, x));
+        }
+
+        private static bool IsInProject(string path, string projectDirectory)
+        {
             // A file is in the project when it is in the directory of the project, outside of the output of builds, and no other project is in a directory between them.
-            if (this.ProjectDirectory == null || !IsInDirectory(path, this.ProjectDirectory) || PathComparer.Equals(path, this.ProjectDirectory))
+            if (!IsInDirectory(path, projectDirectory) || PathComparer.Equals(path, projectDirectory))
             {
                 return false;
             }
 
-            var relativePath = Path.GetRelativePath(this.ProjectDirectory, path);
+            var relativePath = Path.GetRelativePath(projectDirectory, path);
             if (IsOutput(relativePath))
             {
                 return false;
             }
 
-            for (var directory = Path.GetDirectoryName(path); directory != null && !PathComparer.Equals(directory, this.ProjectDirectory); directory = Path.GetDirectoryName(directory))
+            for (var directory = Path.GetDirectoryName(path); directory != null && !PathComparer.Equals(directory, projectDirectory); directory = Path.GetDirectoryName(directory))
             {
                 if (Directory.Exists(directory) && Directory.GetFiles(directory, ProjectFilePattern).Length > 0)
                 {

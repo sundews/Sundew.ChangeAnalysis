@@ -1,15 +1,17 @@
 <Project>
   <!--
-    Imported by sva's build host before Microsoft.Common.CurrentVersion.targets, as CustomBeforeMicrosoftCommonTargets, in the design-time builds that give the arguments of the compiler.
-    What such a build writes to the intermediate and output folders goes to a folder of sva's own, so that nothing in the repository is written, not even an empty folder:
+    Imported before Microsoft.Common.CurrentVersion.targets sets the paths, as CustomBeforeMicrosoftCommonTargets, see Sva.DesignTime.props, and after the .user file of the project.
+    What a design-time build writes to the intermediate and output folders goes to a folder of sva's own, so that nothing in the repository is written, not even an empty folder:
     the hash of the path of the project keeps two projects of the same name apart. A project that references another asks it for its paths with the same properties, so it gets these.
-    The file that the project itself sets as CustomBeforeMicrosoftCommonTargets, if any, is imported as well.
+    The file that was set as CustomBeforeMicrosoftCommonTargets before, if any, is imported as well, and so is one that the project only sets when there is none, which the host found by evaluating it without these files.
   -->
   <PropertyGroup>
+    <SvaChainedCustomBeforeMicrosoftCommonTargets Condition="'$(SvaChainedCustomBeforeMicrosoftCommonTargets)' == ''">$(MSBuildExtensionsPath)\v$(MSBuildToolsVersion)\Custom.Before.Microsoft.Common.targets</SvaChainedCustomBeforeMicrosoftCommonTargets>
     <_SvaProjectRoot>$(SvaIntermediateRoot)\$(MSBuildProjectName)-$([MSBuild]::StableStringHash($(MSBuildProjectFullPath)))\</_SvaProjectRoot>
     <IntermediateOutputPath>$(_SvaProjectRoot)obj\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
     <OutputPath>$(_SvaProjectRoot)bin\$(Configuration)\$(TargetFramework)\</OutputPath>
     <OutDir>$(OutputPath)</OutDir>
   </PropertyGroup>
-  <Import Project="$(SvaChainedCustomBeforeMicrosoftCommonTargets)" Condition="'$(SvaChainedCustomBeforeMicrosoftCommonTargets)' != '' and Exists('$(SvaChainedCustomBeforeMicrosoftCommonTargets)')" />
+  <Import Project="$(SvaChainedCustomBeforeMicrosoftCommonTargets)" Condition="Exists('$(SvaChainedCustomBeforeMicrosoftCommonTargets)')" />
+  <Import Project="$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)" Condition="'$(SvaEvaluatedProject)' == '$(MSBuildProjectFullPath)' and '$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)' != '' and '$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)' != '$(SvaChainedCustomBeforeMicrosoftCommonTargets)' and Exists('$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)')" />
 </Project>

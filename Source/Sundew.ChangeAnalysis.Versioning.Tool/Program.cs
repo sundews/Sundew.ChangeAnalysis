@@ -287,22 +287,31 @@ internal static class Program
         var packages = sides.HeadPackages;
         var baseline = sides.BasePackages ?? ValueArray<Package>.Empty;
 
+        // What only the package of one of the projects that pack an id tells is not told of the others. A .NET tool has neither an API nor dependencies to compare.
+        foreach (var package in sides.Pairs == null ? [] : packages.Where(x => x.Frameworks.Count > 0))
+        {
+            if (sides.Head.Count(x => x.IsGiven && x.IsPackable && string.Equals(x.PackageId, package.Id, StringComparison.OrdinalIgnoreCase)) is var projectCount && projectCount > 1)
+            {
+                Diagnostics.WriteWarning(WarningCode, $"{projectCount} projects pack {package.Id}, and the API, the dependencies and the files are only compared for {Path.GetRelativePath(rootDirectory, package.Source).Replace(Path.DirectorySeparatorChar, '/')}. A change of the sources of the others is taken to leave their API as it is.");
+            }
+        }
+
         // A version that a project declares is the floor of the bump, against the version of the release, or against the version that the project declared at the base when the base has none.
         // Only a version that was changed since the base counts: a project that declares none evaluates to the default of the SDK, 1.0.0, on both sides, and so does one whose version
         // is set by the build, such as from a tag, which cannot be told apart from a version that the project declares. A project that was added since has no version to compare with.
         // The declared level is a level of the version itself, which a version below 1.0 does not shift: 1.0.0 after 0.3.0 is a major version, as it says.
+        // Projects that pack the same id have versions of their own, such as those of a .NET tool for each version of .NET, so each is compared with its own version at the base instead of that of the release.
         var declared = new List<(string Id, NuGetVersion BaseVersion, NuGetVersion Version, ChangeLevel Level)>();
-        if (sides.Base != null)
+        if (sides.Pairs is { } pairs)
         {
             foreach (var project in sides.Head.Where(x => x.IsGiven && x.IsPackable))
             {
-                var baseProject = sides.Base.FirstOrDefault(x => x.IsGiven && x.IsPackable && string.Equals(x.PackageId, project.PackageId, StringComparison.OrdinalIgnoreCase));
-                if (project.Version is not { } version || baseProject?.Version is not { } baseDeclaredVersion || VersionComparer.VersionRelease.Equals(version, baseDeclaredVersion))
+                if (project.Version is not { } version || pairs.GetBase(project)?.Version is not { } baseDeclaredVersion || VersionComparer.VersionRelease.Equals(version, baseDeclaredVersion))
                 {
                     continue;
                 }
 
-                var declaredBaseVersion = baseVersion ?? baseDeclaredVersion;
+                var declaredBaseVersion = pairs.IsShared(project.PackageId) ? baseDeclaredVersion : baseVersion ?? baseDeclaredVersion;
                 if (VersionLevels.GetDeclaredLevel(declaredBaseVersion, version) is var level && level > ChangeLevel.None)
                 {
                     declared.Add((project.PackageId, declaredBaseVersion, version, level));
@@ -362,7 +371,16 @@ internal static class Program
                     return Fail($"The packages of {Describe(changeBase)} are not found: {string.Join(", ", missing)} {(missing.Count == 1 ? "is" : "are")} in neither the global packages folder nor the NuGet sources of the repository ({ReleaseBaseline.DescribeSources(feeds)}), so the public API cannot be compared with them.");
                 }
 
-                apiBaseline = foundBaseline;
+                // What the XAML compiler of the Windows App SDK adds to the assemblies of the release would be told as removed, since the projects are not compiled with it.
+                // Neither is a release compared that another project packed than the one that is compared, when several projects pack its id.
+                apiBaseline = foundBaseline.Select(x => x switch
+                {
+                    _ when x.Frameworks.Any(framework => framework.Assemblies.Any(assembly => WindowsAppSdkXaml.IsIn(assembly.Image))) =>
+                        x with { Api = new PackageApi.NotPredicted($"the XAML compiler of the Windows App SDK added public types and members to the assemblies of {x.Id} {x.Version}, which only a build does; --base sources compares its API with the projects at the base, which have none of them either") },
+                    _ when sides.Pairs?.IsReleaseProjectKnown(x.Id) == false && baseline.First(package => string.Equals(package.Id, x.Id, StringComparison.OrdinalIgnoreCase)) is var basePackage && !HasSameFrameworks(basePackage, x) =>
+                        x with { Api = new PackageApi.NotPredicted($"several projects pack {x.Id}, and the one that packed {x.Version} is not known; --base sources compares its API with the projects at the base") },
+                    _ => x,
+                }).ToList();
                 var predictionResult = await PredictApiAsync(arguments.ProjectsPath!, packages, comparedPackages, sides.Head, GetKeepsXamlTypeHelper(comparedPackages, foundBaseline), null, cancellationToken).ConfigureAwait(false);
                 if (!predictionResult.TryGet(out var prediction, out var predictionError))
                 {
@@ -375,7 +393,7 @@ internal static class Program
 
             // The packages of the projects map the changed files to the packages as the debug information of a build does. The API of a package that was not compiled is not compared,
             // and the documentation file that a build writes is not there to compare.
-            var packagesWithoutApi = packages.Where(x => x.Api is not PackageApi.Predicted).Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var packagesWithoutApi = packages.Where(x => x.Api is not PackageApi.Predicted).Concat(apiBaseline.Where(x => x.Api is PackageApi.NotPredicted)).Select(x => x.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var sourceComparison = SourceComparer.Compare(changeSet, packages, new SourceComparisonOptions(rootDirectory) { ComparesPackages = true, PackagesWithoutApi = packagesWithoutApi, ComparesDocumentationFiles = false }, cancellationToken);
             var sourceContext = new SourceContext(changeBase, changeSet.FileChanges.Count, sourceComparison, feeds);
             return Finish(arguments, packages, baseline, [globalPackages, .. feeds], sourceContext, package => !baseIds.Contains(package.Id), projectContext, apiBaseline, cancellationToken);
@@ -440,7 +458,7 @@ internal static class Program
                     ["ProvideCommandLineArgs"] = "true",
                     ["BuildProjectReferences"] = "false",
                     ["NonExistentFile"] = @"__NonExistentSubDir__\__NonExistentFile__",
-                    ["CustomBeforeMicrosoftCommonTargets"] = Path.Combine(BuildHostProcess.HostDirectory, "Sva.DesignTime.targets"),
+                    ["CustomBeforeMicrosoftCommonProps"] = Path.Combine(BuildHostProcess.HostDirectory, "Sva.DesignTime.props"),
                     ["SvaIntermediateRoot"] = intermediateRoot,
                 }.ToImmutableSortedDictionary(StringComparer.Ordinal);
                 var runner = new BuildHostDesignTimeBuildRunner(host);
@@ -529,15 +547,13 @@ internal static class Program
     private static Func<DesignTimeUnit, bool> GetKeepsXamlTypeHelper(IReadOnlyList<Package> comparedPackages, IReadOnlyList<Package> releasePackages)
     {
         // Whether a build has the type helper of WPF only a build tells, so the assembly of a framework has it when the release has it, which a change of the XAML seldom changes.
-        // The framework of the release has the version of its platform, such as net10.0-windows7.0, which the project need not name.
         var releases = releasePackages.ToDictionary(x => x.Id, StringComparer.OrdinalIgnoreCase);
         return unit =>
         {
             var framework = NuGetFramework.Parse(unit.TargetFramework);
-            bool IsFramework(NuGetFramework releaseFramework) => releaseFramework.Framework == framework.Framework && releaseFramework.Version == framework.Version && string.Equals(releaseFramework.Platform, framework.Platform, StringComparison.OrdinalIgnoreCase);
             return comparedPackages.Where(x => PathComparer.Equals(x.Source, unit.ProjectFilePath)).Any(package =>
                 releases.TryGetValue(package.Id, out var release)
-                && release.Frameworks.FirstOrDefault(x => IsFramework(x.Framework))?.Assemblies.FirstOrDefault(x => string.Equals(x.Name, unit.AssemblyName, StringComparison.OrdinalIgnoreCase)) is { } assembly
+                && release.Frameworks.FirstOrDefault(x => IsSameFramework(framework, x.Framework))?.Assemblies.FirstOrDefault(x => string.Equals(x.Name, unit.AssemblyName, StringComparison.OrdinalIgnoreCase)) is { } assembly
                 && XamlTypeHelper.IsIn(assembly.Image));
         };
     }
@@ -639,12 +655,11 @@ internal static class Program
 
         // The packages on both sides have the version of the release, so that the references between the packages of the repository, which share it, compare equal.
         // Without the version of a release, they have the version that the project declares now.
-        var headVersions = head.Where(x => x.IsGiven && x.IsPackable).GroupBy(x => x.PackageId, StringComparer.OrdinalIgnoreCase).ToDictionary(x => x.Key, x => x.First().Version, StringComparer.OrdinalIgnoreCase);
         var defaultVersion = new NuGetVersion(1, 0, 0);
-        var headPackages = ProjectPackages.Create(head, x => baseVersion ?? x.Version ?? defaultVersion);
+        ValueArray<Package> CreateHeadPackages(Func<EvaluatedProject, bool> isPreferred) => ProjectPackages.Create(head, x => baseVersion ?? x.Version ?? defaultVersion, isPreferred);
         if (changeBase == null || treeSource == null || relativePath == null)
         {
-            return R.Success(new ProjectSides(head, null, null, headPackages, null, notes));
+            return R.Success(new ProjectSides(head, null, null, CreateHeadPackages(_ => false), null, notes));
         }
 
         var description = Describe(changeBase);
@@ -683,9 +698,12 @@ internal static class Program
             }
 
             // The files that the packages of the base pack are read before the copy is deleted.
-            var basePackages = ProjectPackages.Create(baseProjects, x => baseVersion ?? headVersions.GetValueOrDefault(x.PackageId) ?? x.Version ?? defaultVersion);
+            var pairs = ProjectPairs.Create(head, rootDirectory!, baseProjects, tree.Directory, baseVersion);
+            var headPackages = CreateHeadPackages(pairs.IsCompared);
+            var headVersions = headPackages.ToDictionary(x => x.Id, x => x.Version, StringComparer.OrdinalIgnoreCase);
+            var basePackages = ProjectPackages.Create(baseProjects, x => baseVersion ?? (pairs.GetHead(x) is { } headProject ? headProject.Version ?? defaultVersion : headVersions.GetValueOrDefault(x.PackageId) ?? x.Version ?? defaultVersion), pairs.IsCompared);
             isTreeKept = keepsBase;
-            return R.Success(new ProjectSides(head, baseProjects, tree.Directory, headPackages, basePackages, notes) { Tree = keepsBase ? tree : null });
+            return R.Success(new ProjectSides(head, baseProjects, tree.Directory, headPackages, basePackages, notes) { Pairs = pairs, Tree = keepsBase ? tree : null });
         }
         finally
         {
@@ -737,6 +755,17 @@ internal static class Program
         {
             Diagnostics.WriteWarning(WarningCode, $"The project {package.Source} packs {package.Id}, which is not among the packages, so it is not compared.");
         }
+    }
+
+    private static bool HasSameFrameworks(Package projectPackage, Package release)
+    {
+        return projectPackage.Frameworks.Count == release.Frameworks.Count && projectPackage.Frameworks.All(x => release.Frameworks.Any(framework => IsSameFramework(x.Framework, framework.Framework)));
+    }
+
+    private static bool IsSameFramework(NuGetFramework projectFramework, NuGetFramework releaseFramework)
+    {
+        // The framework of the release has the version of its platform, such as net10.0-windows7.0, which the project need not name.
+        return releaseFramework.Framework == projectFramework.Framework && releaseFramework.Version == projectFramework.Version && string.Equals(releaseFramework.Platform, projectFramework.Platform, StringComparison.OrdinalIgnoreCase);
     }
 
     private static IReadOnlyList<string> GetChangedDeclarations(PackageComparison comparison, PackageSourceChanges? sourceChanges)
@@ -1159,6 +1188,11 @@ internal static class Program
     /// <param name="Notes">What differs between the evaluations besides the changes, such as the global.json files that the base is evaluated with.</param>
     private sealed record ProjectSides(IReadOnlyList<EvaluatedProject> Head, IReadOnlyList<EvaluatedProject>? Base, string? BaseDirectory, ValueArray<Package> HeadPackages, ValueArray<Package>? BasePackages, IReadOnlyList<string> Notes)
     {
+        /// <summary>
+        /// Gets the projects with those at the base that they are compared with, or <c>null</c> when there is no base.
+        /// </summary>
+        public ProjectPairs? Pairs { get; init; }
+
         /// <summary>
         /// Gets the copy of the base, when it was kept for compiling the projects at the base, which the caller deletes; otherwise <c>null</c>.
         /// </summary>

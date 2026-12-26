@@ -601,6 +601,7 @@ How it works:
 * **The assemblies are compiled in memory.** For a packed project that the release had, MSBuild of the SDK that the projects choose, as `dotnet --version` tells in their folder, runs a design-time build of the `Compile` target for each framework,
   the way an editor asks for the arguments of the compiler: in the `Release` configuration, without building the projects that it references, without running the compiler, and with `obj` and `bin` in a temporary folder,
   so nothing is written into the repository, not even an empty folder.
+  The files that a project or its packages set as `CustomBeforeMicrosoftCommonTargets` and `CustomBeforeMicrosoftCSharpTargets` are imported as in a build. Only a project that replaces both in its own file, or the first one in its `.user` file, has its own `obj` and `bin` written to.
   MSBuild runs in a process of its own that comes with the tool, on the runtime of that SDK; when `sva` ends without stopping it, such as when it is killed, the process cancels its builds and ends.
   The compiler of `sva` then compiles the sources with those arguments, and runs the source generators and their options from `.editorconfig` files:
   a project of the repository that a project references, also as a source generator, is compiled from its sources as well, since it is not built yet. Only the metadata of the assemblies is made, as the build would make them with the `Release` configuration,
@@ -613,6 +614,11 @@ How it works:
   so that a major version that was raised by hand is what the release gets. Without a version in the name of the base, the version that the project declared at the base is compared instead.
   A version that did not change is not a floor: a project that declares none has the default of the SDK, `1.0.0`, on both sides, as one whose version the build sets, such as from a tag.
   The floor is the level of the version as it is written, which `--below-one` does not shift: `1.0.0` after `0.3.0` is a major bump.
+* **Several projects can pack one package id**, such as a .NET tool with a project for each version of .NET, whose versions start with that of .NET, `10.6.2` and `8.6.2`: each is a line of versions of its own.
+  A project is paired with the one at the base that has the same target frameworks, or else the same path, and the version that it declares is compared with the version of that one instead of that of the release, when the projects declared different versions at the base.
+  A project without one, such as for a new version of .NET, declares no bump, unless none of the projects has one, as when they were joined to one project: then the highest version is compared with the release.
+  A change of the sources or the project file of any of them is a change of the package. The API, the dependencies and the files are only compared for one of them, the one that declared the version of the release, or else the first one that the base has as well,
+  which a warning (SVA1003) says for libraries. When none declared the version of the release and its package has other target frameworks than the compared project had, the API is not compared with the release, which a warning says as well.
 
 The prediction fails (SVA1001) when it cannot be made, as the build would fail: a project that is not restored, or whose restore is out of date, because a package that it references has another version in its `obj/project.assets.json`;
 MSBuild errors in the design-time build; an SDK that is not found or a build process of `sva` that does not start; packages of the release that are not found; and, with `--base sources`, projects at the base that cannot be restored.
@@ -631,6 +637,9 @@ What a prediction does not see, and the packages of the build do:
   which a warning (SVA1003) says. A project that is only built first, such as with `ReferenceOutputAssembly` false, plays no part, and neither does one that compiles nothing.
 * **The type helper of WPF**, `XamlGeneratedNamespace.GeneratedInternalTypeHelper`, which the build generates for XAML that uses internal types or members of its own project, and the design-time build for XAML that uses any of its types:
   whether the build has it is taken from the release. With `--base sources`, neither side has it.
+* **What the XAML compiler of the Windows App SDK adds**, for WinUI projects with XAML: a public metadata provider, and public members of the classes that the XAML defines, which it generates from an assembly that it compiles first.
+  The public API of a package whose release has them is not compared with the release, which a warning (SVA1003) says. With `--base sources`, neither side has them, and the API is compared.
+  A class of another package that derives from such a class is compared with the release, and may be told as no longer implementing what is generated for its base class.
 * **A base without a version in its name**, such as `--since origin/main`: there is no package to compare the API with, so a changed declaration is taken to leave it as it is, and a warning says so.
   The commit of a release, `--since commit:<sha>`, is given the version it was released as with `--base-version`, and `--base sources` compares the API with the projects at any base.
 

@@ -66,7 +66,7 @@ public class BuildHostFixture
                 ["SkipCompilerExecution"] = "true",
                 ["ProvideCommandLineArgs"] = "true",
                 ["BuildProjectReferences"] = "false",
-                ["CustomBeforeMicrosoftCommonTargets"] = Path.Combine(GetHostDirectory(), "Sva.DesignTime.targets"),
+                ["CustomBeforeMicrosoftCommonProps"] = Path.Combine(GetHostDirectory(), "Sva.DesignTime.props"),
                 ["SvaIntermediateRoot"] = intermediateRoot,
             };
             await host.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new Protocol.HostRequest(1, Protocol.DesignTimeBuild, new Protocol.DesignTimeBuildRequest(projectFilePath, globalProperties)), Protocol.Context.Default.HostRequest));

@@ -24,7 +24,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="Sva.DesignTime.targets" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="Sva.DesignTime.props;Sva.DesignTime.targets;Sva.DesignTime.Language.targets" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

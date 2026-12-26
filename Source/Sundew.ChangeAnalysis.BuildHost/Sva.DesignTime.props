@@ -1,0 +1,20 @@
+<Project>
+  <!--
+    Imported by sva's build host in Microsoft.Common.props, as CustomBeforeMicrosoftCommonProps, in the design-time builds that give the arguments of the compiler.
+    That is after Directory.Build.props and the props of the packages, and before the content of the project, for projects of every language.
+    It puts sva's files in front of those that are imported before the targets, and these import the ones that were set, such as those of the Windows App SDK, which its packages check.
+    None of these properties is a global one, which would replace what a project sets, also only for one of its frameworks.
+  -->
+  <Import Project="$(SvaChainedCustomBeforeMicrosoftCommonProps)" Condition="'$(SvaChainedCustomBeforeMicrosoftCommonProps)' != '' and Exists('$(SvaChainedCustomBeforeMicrosoftCommonProps)')" />
+  <PropertyGroup>
+    <SvaBeforeCommonTargets>$(MSBuildThisFileDirectory)Sva.DesignTime.targets</SvaBeforeCommonTargets>
+    <SvaChainedCustomBeforeMicrosoftCommonTargets>$(CustomBeforeMicrosoftCommonTargets)</SvaChainedCustomBeforeMicrosoftCommonTargets>
+    <CustomBeforeMicrosoftCommonTargets>$(SvaBeforeCommonTargets)</CustomBeforeMicrosoftCommonTargets>
+    <SvaChainedCustomBeforeMicrosoftCSharpTargets>$(CustomBeforeMicrosoftCSharpTargets)</SvaChainedCustomBeforeMicrosoftCSharpTargets>
+    <SvaChainedCustomBeforeMicrosoftCSharpTargets Condition="'$(SvaChainedCustomBeforeMicrosoftCSharpTargets)' == ''">$(MSBuildExtensionsPath)\v$(MSBuildToolsVersion)\Custom.Before.Microsoft.CSharp.targets</SvaChainedCustomBeforeMicrosoftCSharpTargets>
+    <CustomBeforeMicrosoftCSharpTargets>$(MSBuildThisFileDirectory)Sva.DesignTime.Language.targets</CustomBeforeMicrosoftCSharpTargets>
+    <SvaChainedCustomBeforeMicrosoftVisualBasicTargets>$(CustomBeforeMicrosoftVisualBasicTargets)</SvaChainedCustomBeforeMicrosoftVisualBasicTargets>
+    <SvaChainedCustomBeforeMicrosoftVisualBasicTargets Condition="'$(SvaChainedCustomBeforeMicrosoftVisualBasicTargets)' == ''">$(MSBuildExtensionsPath)\v$(MSBuildToolsVersion)\Custom.Before.Microsoft.VisualBasic.targets</SvaChainedCustomBeforeMicrosoftVisualBasicTargets>
+    <CustomBeforeMicrosoftVisualBasicTargets>$(MSBuildThisFileDirectory)Sva.DesignTime.Language.targets</CustomBeforeMicrosoftVisualBasicTargets>
+  </PropertyGroup>
+</Project>

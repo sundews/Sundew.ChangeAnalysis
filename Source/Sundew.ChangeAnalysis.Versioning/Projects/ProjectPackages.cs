@@ -48,12 +48,24 @@ public static class ProjectPackages
     /// <returns>The packages, ordered by id.</returns>
     public static ValueArray<Package> Create(IReadOnlyList<EvaluatedProject> projects, Func<EvaluatedProject, NuGetVersion> getVersion)
     {
+        return Create(projects, getVersion, _ => false);
+    }
+
+    /// <summary>
+    /// Makes the packages of the given projects that are packed, where several projects may pack one package id, such as a .NET tool with a project for each version of .NET.
+    /// Such a package is that of one of its projects, with the source files of all of them, so that a change of any of them is a change of the package.
+    /// </summary>
+    /// <param name="projects">The evaluated projects, with those they reference, see <see cref="ProjectEvaluator"/>.</param>
+    /// <param name="getVersion">Gets the version that a package of a project is given, which a reference to the project depends on as well.</param>
+    /// <param name="isPreferred">Tells the project whose package is taken when several projects pack its id. It is the first one of them when it tells none.</param>
+    /// <returns>The packages, ordered by id.</returns>
+    public static ValueArray<Package> Create(IReadOnlyList<EvaluatedProject> projects, Func<EvaluatedProject, NuGetVersion> getVersion, Func<EvaluatedProject, bool> isPreferred)
+    {
         var byPath = projects.GroupBy(x => x.ProjectFilePath, PathComparer).ToDictionary(x => x.Key, x => x.First(), PathComparer);
         return projects
             .Where(x => x.IsGiven && x.IsPackable)
-            .Select(x => Create(x, byPath, getVersion))
-            .GroupBy(x => x.Id, StringComparer.OrdinalIgnoreCase)
-            .Select(x => x.First())
+            .GroupBy(x => x.PackageId, StringComparer.OrdinalIgnoreCase)
+            .Select(x => Create(x.OrderByDescending(isPreferred).ToList(), byPath, getVersion))
             .OrderBy(x => x.Id, StringComparer.OrdinalIgnoreCase)
             .ToValueArray();
     }
@@ -76,13 +88,21 @@ public static class ProjectPackages
         return defined.Concat(frameworkSymbols).Concat(ReleaseSymbols).Distinct(StringComparer.Ordinal).ToValueArray();
     }
 
+    private static Package Create(IReadOnlyList<EvaluatedProject> projects, Dictionary<string, EvaluatedProject> projectsByPath, Func<EvaluatedProject, NuGetVersion> getVersion)
+    {
+        var package = Create(projects[0], projectsByPath, getVersion);
+        return projects.Count == 1
+            ? package
+            : package with { DebugInformation = projects.SelectMany(x => GetDebugInformation(x, projectsByPath, HasDocumentationFile(x))).OrderBy(x => x.AssemblyPath, StringComparer.Ordinal).ToValueArray() };
+    }
+
     private static Package Create(EvaluatedProject project, Dictionary<string, EvaluatedProject> projects, Func<EvaluatedProject, NuGetVersion> getVersion)
     {
         var version = getVersion(project);
         var isTool = project.IsTool;
         var frameworks = project.Frameworks;
         var includesBuildOutput = !string.Equals(project.GetProperty("IncludeBuildOutput"), bool.FalseString, StringComparison.OrdinalIgnoreCase);
-        var hasDocumentationFile = project.IsTrue("GenerateDocumentationFile") || project.GetProperty("DocumentationFile") != null;
+        var hasDocumentationFile = HasDocumentationFile(project);
 
         // NuGet prunes the packages of a framework when the project says so, and otherwise for all of its frameworks when one of them is .NET 10 or later, which is what the SDK tells by default.
         var prunesByDefault = frameworks.Any(x => x.IsTrue("RestorePackagePruningDefault"));
@@ -115,6 +135,11 @@ public static class ProjectPackages
             // A package without assemblies that code compiles against, such as a .NET tool or one that only brings others, has the public API of its package from a build, which has none, without compiling.
             Api = packageFrameworks.Count == 0 ? new PackageApi.Predicted() : new PackageApi.NotCompiled(),
         };
+    }
+
+    private static bool HasDocumentationFile(EvaluatedProject project)
+    {
+        return project.IsTrue("GenerateDocumentationFile") || project.GetProperty("DocumentationFile") != null;
     }
 
     private static ValueArray<PackageDependency> GetDependencies(EvaluatedFramework framework, bool prunes, Dictionary<string, EvaluatedProject> projects, Func<EvaluatedProject, NuGetVersion> getVersion)

@@ -298,6 +298,150 @@ public class PredictionApiFixture
     }
 
     [Test]
+    [Arguments("net10.0")]
+    [Arguments("net8.0;net10.0")]
+    public async Task Run_When_PackagesChainTheirImportsBeforeTheCommonTargets_Then_ThePredictionShouldKeepTheChain(string targetFrameworks)
+    {
+        // As the packages of the Windows App SDK do, which WinUI and MAUI projects have: each sets the import to a file of its own, which imports the one before it, and fails the build when that was replaced.
+        // What a restore imports for a project with several target frameworks is only there for one of them.
+        using var release = new Release(targetFrameworks: targetFrameworks, setUp: repository =>
+        {
+            const string checks = "<Error Condition=\"'$(IsFirstImported)' != 'true' or '$(IsSecondImported)' != 'true'\" Text=\"The chain of imports is broken.\" />";
+            repository.Write("Directory.Build.targets", $"<Project InitialTargets=\"CheckImports\">\n  <Target Name=\"CheckImports\" Condition=\"'$(TargetFramework)' != ''\">\n    {checks}\n  </Target>\n</Project>\n");
+            var properties = string.Empty;
+            foreach (var name in new[] { "First", "Second" })
+            {
+                properties += $"<Previous{name}>$(CustomBeforeMicrosoftCommonTargets)</Previous{name}><CustomBeforeMicrosoftCommonTargets>$(MSBuildThisFileDirectory){name}.targets</CustomBeforeMicrosoftCommonTargets>";
+                repository.Write($"src/Shop/{name}.targets", $"<Project>\n  <PropertyGroup><Is{name}Imported>true</Is{name}Imported><DefineConstants>$(DefineConstants);{name.ToUpperInvariant()}</DefineConstants></PropertyGroup>\n  <Import Project=\"$(Previous{name})\" Condition=\"'$(Previous{name})' != ''\" />\n</Project>\n");
+            }
+
+            var condition = targetFrameworks.Contains(';') ? " Condition=\"'$(TargetFramework)' != ''\"" : string.Empty;
+            repository.Write("src/Shop/Directory.Build.props", $"<Project>\n  <PropertyGroup{condition}>{properties}</PropertyGroup>\n</Project>\n");
+        });
+        release.Repository.Write(Release.OrderPath, "namespace Shop;\n\npublic class Order\n{\n#if !FIRST || !SECOND\n    public int Count() => 1;\n#endif\n}\n");
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync();
+
+        // The member is only compiled without the files of the chain, so its removal tells that the compiler arguments have what they set.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Order.Count()'");
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    [Arguments("CustomBeforeMicrosoftCommonTargets", "Directory.Build.props")]
+    [Arguments("CustomBeforeMicrosoftCSharpTargets", "Directory.Build.props")]
+    [Arguments("CustomBeforeMicrosoftCommonTargets", "Shop.csproj")]
+    [Arguments("CustomBeforeMicrosoftCommonProps", null)]
+    public async Task Run_When_AProjectSetsAFileThatIsImportedBeforeTheTargets_Then_ThePredictionShouldImportItAsWell(string property, string? conditionedFile)
+    {
+        // The file is only set for each of the frameworks, as a restore does it, except for the one that is imported before the framework is known.
+        var isConditioned = conditionedFile != null;
+        var properties = $"<PropertyGroup{(isConditioned ? " Condition=\"'$(TargetFramework)' != ''\"" : string.Empty)}><{property}>$(MSBuildThisFileDirectory)Before.targets</{property}></PropertyGroup>";
+        using var release = new Release(targetFrameworks: "net8.0;net10.0", setUp: repository =>
+        {
+            repository.Write("src/Shop/Before.targets", "<Project>\n  <PropertyGroup><DefineConstants>$(DefineConstants);BEFORE</DefineConstants></PropertyGroup>\n</Project>\n");
+            if (conditionedFile == "Shop.csproj")
+            {
+                repository.Write(Release.LibraryProjectPath, Release.Library($"</PropertyGroup>{properties}<PropertyGroup>", targetFrameworks: "net8.0;net10.0"));
+            }
+            else
+            {
+                repository.Write("src/Shop/Directory.Build.props", $"<Project>\n  {properties}\n</Project>\n");
+            }
+        });
+        release.Repository.Write(Release.OrderPath, "namespace Shop;\n\npublic class Order\n{\n#if BEFORE\n    public int Count() => 1;\n#endif\n}\n");
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync();
+
+        // Without the file, the member would be told as removed, which is a major change.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine, result.Error);
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    [Arguments("CustomBeforeMicrosoftCommonTargets")]
+    [Arguments("CustomBeforeMicrosoftCSharpTargets")]
+    public async Task Run_When_AProjectOnlySetsAFileThatIsImportedBeforeTheTargetsWhenThereIsNone_Then_ThePredictionShouldImportIt(string property)
+    {
+        using var release = new Release(setUp: repository =>
+        {
+            repository.Write("src/Shop/Before.targets", "<Project>\n  <PropertyGroup><DefineConstants>$(DefineConstants);BEFORE</DefineConstants></PropertyGroup>\n</Project>\n");
+            repository.Write(Release.LibraryProjectPath, Release.Library($"<{property} Condition=\"'$({property})' == ''\">$(MSBuildThisFileDirectory)Before.targets</{property}>"));
+        });
+        release.Repository.Write(Release.OrderPath, "namespace Shop;\n\npublic class Order\n{\n#if BEFORE\n    public int Count() => 1;\n#endif\n}\n");
+
+        var result = await release.RunAsync();
+
+        // Without the file, the member would be told as removed, which is a major change.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("none" + Environment.NewLine, result.Error);
+    }
+
+    [Test]
+    public async Task Run_When_AProjectSetsItsPathsOrHasNoLanguage_Then_TheRepositoryShouldNotChange()
+    {
+        // The .user file is imported by the targets, after the content of the project. A project without the targets of a language, as Microsoft.Build.NoTargets makes it, is asked for its paths as well.
+        using var release = new Release(items: "<ProjectReference Include=\"..\\Assets\\Assets.csproj\" ReferenceOutputAssembly=\"false\" />", setUp: repository =>
+        {
+            repository.Write("src/Shop/Shop.csproj.user", "<Project>\n  <PropertyGroup><OutputPath>userout/</OutputPath><OutDir>userout2/</OutDir></PropertyGroup>\n</Project>\n");
+            repository.Write("src/Assets/Assets.csproj", "<Project>\n  <Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" />\n  <PropertyGroup><TargetFramework>net10.0</TargetFramework><IsPackable>false</IsPackable><CopyBuildOutputToOutputDirectory>false</CopyBuildOutputToOutputDirectory><SkipCopyBuildProduct>true</SkipCopyBuildProduct><ProduceReferenceAssembly>false</ProduceReferenceAssembly><GenerateDependencyFile>false</GenerateDependencyFile><LanguageTargets>$(MSBuildToolsPath)\\Microsoft.Common.targets</LanguageTargets></PropertyGroup>\n  <Import Project=\"Sdk.targets\" Sdk=\"Microsoft.NET.Sdk\" />\n  <Target Name=\"CoreCompile\" />\n  <Target Name=\"CreateManifestResourceNames\" />\n</Project>\n");
+        });
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+        await release.PrepareAsync();
+
+        // The folders of the release are gone, as in a fresh clone, so that it shows when the prediction makes them again.
+        foreach (var folder in new[] { "src/Shop/userout", "src/Shop/userout2", "src/Shop/bin", "src/Shop/obj/Release", "src/Assets/bin", "src/Assets/obj/Release" }.Select(x => release.Repository.GetPath(x)).Where(Directory.Exists))
+        {
+            Directory.Delete(folder, true);
+        }
+
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    [Arguments("release", "patch")]
+    [Arguments("sources", "major")]
+    public async Task Run_When_TheReleaseHasWhatTheXamlCompilerOfTheWindowsAppSdkAdds_Then_OnlyTheSourcesOfTheBaseShouldBeCompared(string baseKind, string expectedBump)
+    {
+        // The compiler of the Windows App SDK is not there on every platform, so a file that only a real build compiles stands for what it generates.
+        const string order = "namespace Shop;\n\npublic partial class Order\n{\n    public int Count() => 1;\n\n    public int Total() => 2;\n}\n";
+        using var release = new Release(order: order, setUp: repository =>
+        {
+            repository.Write("src/Shop/Generated/Xaml.cs", "namespace Shop.Shop_XamlTypeInfo\n{\n    public class XamlMetaDataProvider { }\n}\n\nnamespace Shop\n{\n    public partial class Order\n    {\n        public void InitializeComponent() { }\n    }\n}\n");
+            repository.Write("src/Shop/Directory.Build.targets", "<Project>\n  <ItemGroup Condition=\"'$(DesignTimeBuild)' == 'true'\">\n    <Compile Remove=\"Generated/Xaml.cs\" />\n  </ItemGroup>\n</Project>\n");
+        });
+        release.Repository.Write(Release.OrderPath, order.Replace("\n    public int Total() => 2;\n", string.Empty));
+
+        var result = await release.RunAsync("src", true, "--base", baseKind);
+
+        // Nothing that the compiler adds is told as removed, and a comparison without the release sees what was removed.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(expectedBump + Environment.NewLine, result.Error);
+        result.Error.Should().NotContain("InitializeComponent").And.NotContain("XamlMetaDataProvider");
+        if (baseKind == "release")
+        {
+            result.Error.Should().Contain("The public API was not compared: the XAML compiler of the Windows App SDK added public types and members to the assemblies of Shop 1.0.0").And.Contain("the public API of Shop was not compared").And.NotContain("shows no difference for it");
+        }
+        else
+        {
+            result.Error.Should().Contain("'Shop.Order.Total()'");
+        }
+    }
+
+    [Test]
     public async Task Run_When_TheProjectsArePredicted_Then_TheRepositoryShouldNotChange()
     {
         using var release = new Release(
