@@ -9,5 +9,11 @@ updates:
     directory: "/Source" # Location of package manifests
     schedule:
       interval: "daily"
+    ignore:
+      # The build host runs on .NET 8, for the SDK of .NET 8, and newer versions have no build for it.
+      - dependency-name: "Microsoft.Build"
+        versions: [">= 17.12"]
+      - dependency-name: "Microsoft.Build.Framework"
+        versions: [">= 17.12"]
     assignees:
       - "hugener"
