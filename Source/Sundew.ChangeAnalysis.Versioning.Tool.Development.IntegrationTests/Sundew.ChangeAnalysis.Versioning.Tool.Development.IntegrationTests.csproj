@@ -30,6 +30,22 @@
     </AssemblyAttribute>
   </ItemGroup>
 
+  <!--
+    The compiler that the generators of the sample repositories are compiled against. It is only downloaded, not referenced, and it stays old on purpose:
+    a build does not run a generator that was compiled against a newer compiler than the one of its SDK, and sva does not run one that was compiled against a newer compiler than its own.
+  -->
+  <PropertyGroup>
+    <GeneratorCompilerVersion>4.8.0</GeneratorCompilerVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.CodeAnalysis.Common" Version="[$(GeneratorCompilerVersion)]" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>GeneratorCompilerPath</_Parameter1>
+      <_Parameter2>$(NuGetPackageRoot)microsoft.codeanalysis.common/$(GeneratorCompilerVersion)/lib/netstandard2.0/Microsoft.CodeAnalysis.dll</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Update="coverlet.collector">
       <PrivateAssets>all</PrivateAssets>

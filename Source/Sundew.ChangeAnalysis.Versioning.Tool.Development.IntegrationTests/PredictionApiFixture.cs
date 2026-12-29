@@ -12,11 +12,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AwesomeAssertions;
-using Microsoft.CodeAnalysis;
 using Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 
 /// <summary>
@@ -751,8 +751,8 @@ public class PredictionApiFixture
 
     private static void WriteGenerator(Git.Development.IntegrationTests.TemporaryRepository repository, string generated)
     {
-        // The generator references the compiler that the tests run with, which no SDK is older than, so that no package is needed to restore it.
-        var compiler = typeof(Compilation).Assembly.Location;
+        // The generator references an old compiler by its path, so that every SDK and sva run it and no package is needed to restore it.
+        var compiler = Path.GetFullPath(typeof(PredictionApiFixture).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(x => x.Key == "GeneratorCompilerPath").Value!);
         repository.Write(GeneratorProjectPath, Release.Library("<IsPackable>false</IsPackable>", $"<Reference Include=\"Microsoft.CodeAnalysis\" HintPath=\"{compiler}\" Private=\"false\" />", version: null));
         repository.Write(GeneratorPath, GeneratorSource(generated));
     }
