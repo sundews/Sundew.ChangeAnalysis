@@ -87,6 +87,7 @@ internal sealed class BuildHostDesignTimeBuildRunner : IDesignTimeBuildRunner
                 ProjectReferences = framework.ProjectReferences.ToValueArray(),
                 PackageReferences = framework.PackageReferences.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase),
                 MarkupErrors = framework.MarkupErrors.ToValueArray(),
+                CompilerVersion = Version.TryParse(framework.CompilerVersion, out var compilerVersion) ? compilerVersion : null,
             });
         }
 

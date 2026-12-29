@@ -194,7 +194,60 @@ public class DesignTimeFixture
     }
 
     [Test]
-    public async Task CompileAsync_When_AGeneratorWasBuiltForANewerCompiler_Then_TheUnitShouldNotBePredicted()
+    [Arguments(-1, false)]
+    [Arguments(0, true)]
+    [Arguments(1, true)]
+    public async Task CompileAsync_When_TheCompilerOfTheBuildIsKnown_Then_AGeneratorThatWasBuiltForANewerOneShouldNotRun(int majorDifference, bool runs)
+    {
+        using var directory = new TemporaryDirectory();
+        var analyzerPath = Path.Combine(directory.Create("analyzers"), "Shop.Generators.dll");
+        File.WriteAllBytes(analyzerPath, CompileLibrary("Shop.Generators", NamesGenerator, typeof(Microsoft.CodeAnalysis.Compilation).Assembly.Location));
+        var compilerVersion = typeof(Microsoft.CodeAnalysis.Compilation).Assembly.GetName().Version!;
+        var buildCompilerVersion = new Version(compilerVersion.Major + majorDifference, compilerVersion.Minor, 0, 0);
+        var core = WriteUnit(directory, "Shop.Core", "namespace Shop.Core;\n\npublic class Money { }\n");
+        core = core with { CommandLineArguments = core.CommandLineArguments.Concat([$"/analyzer:{analyzerPath}", "/additionalfile:names.txt"]).ToValueArray(), CompilerVersion = buildCompilerVersion };
+        File.WriteAllText(Path.Combine(core.ProjectDirectory, "names.txt"), "Basket\n");
+        var shop = WriteUnit(directory, "Shop", "namespace Shop;\n\npublic class Order : Shop.Core.Money { }\n", core.TargetPath);
+
+        var result = await DesignTimeCompiler.CompileAsync([core, shop], [core, shop]);
+
+        // The compiler of sva could run it, and that of the build skips it with a warning, which a project that references the project has to know as well.
+        var predicted = result.Should().AllBeOfType<UnitApi.Predicted>().And.HaveCount(2).And.Subject.Cast<UnitApi.Predicted>().ToList();
+        GetPublicTypes(predicted[0].Image).Should().BeEquivalentTo(runs ? ["Shop.Core.Money", "Shop.NoneBasket"] : ["Shop.Core.Money"]);
+        predicted[0].Generators.Count.Should().Be(runs ? 1 : 0);
+        predicted[0].SkippedGenerators.Count.Should().Be(runs ? 0 : 1);
+        predicted[0].SkippedGenerators.Should().OnlyContain(x => x.Contains(analyzerPath) && x.Contains(compilerVersion.ToString()) && x.Contains(buildCompilerVersion.ToString()));
+        predicted[1].SkippedGenerators.Should().Equal(predicted[0].SkippedGenerators);
+    }
+
+    [Test]
+    public async Task CompileAsync_When_TheSourcesNeedAGeneratorThatTheBuildDoesNotRun_Then_TheUnitThatIsNotPredictedShouldTellIt()
+    {
+        using var directory = new TemporaryDirectory();
+        var analyzerPath = Path.Combine(directory.Create("analyzers"), "Shop.Generators.dll");
+        File.WriteAllBytes(analyzerPath, CompileLibrary("Shop.Generators", NamesGenerator, typeof(Microsoft.CodeAnalysis.Compilation).Assembly.Location));
+        var core = WriteUnit(directory, "Shop.Core", "namespace Shop.Core;\n\npublic class Money\n{\n    public Shop.NoneBasket? Basket => null;\n}\n");
+        core = core with { CommandLineArguments = core.CommandLineArguments.Concat([$"/analyzer:{analyzerPath}", "/additionalfile:names.txt"]).ToValueArray(), CompilerVersion = new Version(4, 0, 0, 0) };
+        File.WriteAllText(Path.Combine(core.ProjectDirectory, "names.txt"), "Basket\n");
+
+        // Also when the project only has it through a source generator of the repository that needs it.
+        var shop = WriteUnit(directory, "Shop", "namespace Shop;\n\npublic class Order { }\n");
+        shop = shop with { CommandLineArguments = shop.CommandLineArguments.Concat([$"/analyzer:{core.TargetPath}"]).ToValueArray() };
+
+        var result = await DesignTimeCompiler.CompileAsync([core, shop], [core, shop]);
+
+        var notPredicted = result.Should().AllBeOfType<UnitApi.NotPredicted>().And.HaveCount(2).And.Subject.Cast<UnitApi.NotPredicted>().ToList();
+        notPredicted[0].Reason.Should().Contain("NoneBasket");
+        notPredicted[0].SkippedGenerators.Should().ContainSingle().Which.Should().Contain(analyzerPath).And.Contain("4.0.0.0");
+        notPredicted[1].Reason.Should().Contain("could not be compiled");
+        notPredicted[1].SkippedGenerators.Should().Equal(notPredicted[0].SkippedGenerators);
+    }
+
+    [Test]
+    [Arguments(null, false)]
+    [Arguments("98.0.0.0", true)]
+    [Arguments("99.0.0.0", false)]
+    public async Task CompileAsync_When_AGeneratorWasBuiltForANewerCompiler_Then_TheUnitShouldOnlyBePredictedWhenTheBuildDoesNotRunIt(string? buildCompilerVersion, bool isPredicted)
     {
         using var directory = new TemporaryDirectory();
 
@@ -205,9 +258,15 @@ public class DesignTimeFixture
         var analyzerPath = Path.Combine(directory.Create("analyzers"), "Shop.Generators.dll");
         File.WriteAllBytes(analyzerPath, CompileLibrary("Shop.Generators", "namespace Shop.Generators;\n\n[Microsoft.CodeAnalysis.Generator]\npublic sealed class NewGenerator : Microsoft.CodeAnalysis.IIncrementalGenerator { }\n", newerCompilerPath));
         var unit = WriteUnit(directory, "Shop", "namespace Shop;\n\npublic class Order { }\n");
-        unit = unit with { CommandLineArguments = unit.CommandLineArguments.Concat([$"/analyzer:{analyzerPath}"]).ToValueArray() };
+        unit = unit with { CommandLineArguments = unit.CommandLineArguments.Concat([$"/analyzer:{analyzerPath}"]).ToValueArray(), CompilerVersion = buildCompilerVersion == null ? null : Version.Parse(buildCompilerVersion) };
 
         var result = await DesignTimeCompiler.CompileAsync([unit], [unit]);
+
+        if (isPredicted)
+        {
+            result.Single().Should().BeOfType<UnitApi.Predicted>().Which.SkippedGenerators.Should().ContainSingle().Which.Should().Contain("99.0.0.0").And.Contain("98.0.0.0");
+            return;
+        }
 
         result.Single().Should().BeOfType<UnitApi.NotPredicted>().Which.Reason.Should().Contain("ReferencesNewerCompiler").And.Contain("99.0.0.0");
     }

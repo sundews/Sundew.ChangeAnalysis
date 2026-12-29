@@ -17,6 +17,11 @@ using Sundew.Base.Collections.Immutable;
 public closed partial record UnitApi(DesignTimeUnit Unit)
 {
     /// <summary>
+    /// Gets what tells about the source generators that did not run, for the target framework and the projects that it references, also as source generators, because a build does not run them either: they were built for a newer compiler than the one of the build.
+    /// </summary>
+    public ValueArray<string> SkippedGenerators { get; init; } = ValueArray<string>.Empty;
+
+    /// <summary>
     /// The assembly was compiled, with the source generators of the project.
     /// </summary>
     /// <param name="Unit">The target framework of the project.</param>

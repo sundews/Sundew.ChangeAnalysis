@@ -467,6 +467,12 @@ internal static class Program
                     return R.Error(compileError);
                 }
 
+                var skippedGenerators = unitApis.SelectMany(x => x.SkippedGenerators).Distinct(StringComparer.Ordinal).ToList();
+                foreach (var skippedGenerator in skippedGenerators)
+                {
+                    Diagnostics.WriteWarning(WarningCode, skippedGenerator);
+                }
+
                 // The projects at the base are compiled in the same way, from their copy, which has what their restore wrote.
                 ValueArray<Package>? basePackages = null;
                 if (baseSources != null)
@@ -474,6 +480,12 @@ internal static class Program
                     if (!(await CompileAsync(runner, globalProperties, baseSources.ComparedPackages, keepsXamlTypeHelper, $"The projects at {baseSources.Description} were restored in their copy for --base sources.", cancellationToken).ConfigureAwait(false)).TryGet(out var baseUnitApis, out var baseCompileError))
                     {
                         return R.Error(baseCompileError);
+                    }
+
+                    // The base is compiled with the SDK of now. One that is skipped on both sides makes no difference between them, and the release may have been built with a newer SDK that ran the others.
+                    foreach (var skippedGenerator in baseUnitApis.SelectMany(x => x.SkippedGenerators).Distinct(StringComparer.Ordinal).Except(skippedGenerators, StringComparer.Ordinal))
+                    {
+                        Diagnostics.WriteWarning(WarningCode, $"At {baseSources.Description}: {skippedGenerator} When the release was built with a newer compiler, its API had what they add, and the comparison does not.");
                     }
 
                     basePackages = PredictedApi.Attach(baseSources.Packages, baseUnitApis);

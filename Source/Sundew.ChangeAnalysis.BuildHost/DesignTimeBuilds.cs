@@ -11,6 +11,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading.Tasks;
 using Microsoft.Build.Definition;
 using Microsoft.Build.Evaluation;
@@ -47,6 +48,12 @@ internal sealed class DesignTimeBuilds
     private const string VersionMetadata = "Version";
     private const string VersionOverrideMetadata = "VersionOverride";
     private const string MarkupWarnings = "SvaMarkupWarnings";
+
+    // The properties that tell which compiler a build runs: a folder that the project chooses, or the one next to the task and the targets, of the SDK or of a package with a compiler.
+    private const string CompilerToolPath = "CscToolPath";
+    private const string CompilerTasksAssembly = "RoslynTasksAssembly";
+    private const string CompilerTargets = "CSharpCoreTargetsPath";
+    private const string CompilerAssembly = "Microsoft.CodeAnalysis.dll";
     private static readonly string[] CompileTargets = ["Compile"];
 
     // The codes of the markup compiler of WPF, which has at most 200 from each thousand, except from 4000. MSBuild knows no pattern for them.
@@ -123,7 +130,7 @@ internal sealed class DesignTimeBuilds
 
         var requestedState = new RequestedProjectState
         {
-            PropertyFilters = ["TargetPath", "TargetRefPath", "AssemblyName", ProjectDirectoryProperty, TargetFrameworkProperty],
+            PropertyFilters = ["TargetPath", "TargetRefPath", "AssemblyName", ProjectDirectoryProperty, TargetFrameworkProperty, CompilerToolPath, CompilerTasksAssembly, CompilerTargets],
             ItemFilters = new Dictionary<string, List<string>>
             {
                 [ArgumentsItem] = [],
@@ -176,7 +183,7 @@ internal sealed class DesignTimeBuilds
     {
         if (state == null)
         {
-            return new Protocol.DesignTimeTargetResult(targetFramework, false, errors, projectDirectory, string.Empty, string.Empty, null, [], [], [], markupErrors);
+            return new Protocol.DesignTimeTargetResult(targetFramework, false, errors, projectDirectory, string.Empty, string.Empty, null, [], [], [], markupErrors, null);
         }
 
         // The state of a build on another node knows no directory of the project, so paths are made full from the one the project evaluates.
@@ -209,7 +216,27 @@ internal sealed class DesignTimeBuilds
             state.GetItems(ArgumentsItem).Select(x => x.EvaluatedInclude).ToArray(),
             state.GetItems(ProjectReferenceItem).Select(x => Path.GetFullPath(x.EvaluatedInclude, directory)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             packageReferences,
-            markupErrors);
+            markupErrors,
+            GetCompilerVersion(GetPath(CompilerToolPath) ?? Path.GetDirectoryName(GetPath(CompilerTasksAssembly) ?? GetPath(CompilerTargets))));
+    }
+
+    private static string? GetCompilerVersion(string? directory)
+    {
+        if (directory == null)
+        {
+            return null;
+        }
+
+        // The compiler for .NET is in a folder of its own next to the task, and a folder that a project chooses has it directly.
+        var path = new[] { Path.Combine(directory, "bincore", CompilerAssembly), Path.Combine(directory, CompilerAssembly) }.FirstOrDefault(File.Exists);
+        try
+        {
+            return path == null ? null : AssemblyName.GetAssemblyName(path).Version?.ToString();
+        }
+        catch (Exception exception) when (exception is IOException or BadImageFormatException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private Protocol.DesignTimeTargetResult Evaluate(Protocol.DesignTimeBuildRequest request, string targetFramework, IReadOnlyDictionary<string, string> hostProperties, string projectDirectory)

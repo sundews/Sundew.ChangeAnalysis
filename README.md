@@ -624,6 +624,9 @@ The prediction fails (SVA1001) when it cannot be made, as the build would fail: 
 MSBuild errors in the design-time build; an SDK that is not found or a build process of `sva` that does not start; packages of the release that are not found; and, with `--base sources`, projects at the base that cannot be restored.
 What only the compile in memory of `sva` has, and the build would not, does not fail it: a source generator that cannot be loaded, such as one that was built for a newer compiler than that of `sva`, a source generator that throws,
 and errors that only that compile reports. The public API of that package is then not compared, which its findings and a warning (SVA1003) say, and in the result it has `apiCompared` `false` and the reason in `apiNote`.
+A source generator that was built for a newer compiler than the one that a build of the project runs, which is that of the SDK, or of a package such as `Microsoft.Net.Compilers.Toolset` when the build uses it, is not run: the compiler of the build does not run it either,
+and warns about it (CS9057), which is an error when the project treats warnings as errors. A warning (SVA1003) names it, since the API that it would add is then missing in the prediction as in the build.
+With `--base sources` the same applies to the projects at the base, which are compiled with the SDK of now: a warning says when only they have such a generator, since the release may have been built with a newer SDK.
 A warning (SVA1003) also says when the compiler of the SDK is newer than that of `sva`, and when a `global.json` in a folder below that of `--projects` chooses another SDK than the one that all projects are built with.
 
 The XAML of a WPF project is compiled by the design-time build, also with an SDK that only does so in Visual Studio, such as that of .NET 8, so targets of the project that hook into it run as well.

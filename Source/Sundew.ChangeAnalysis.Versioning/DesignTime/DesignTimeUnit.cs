@@ -50,6 +50,12 @@ public sealed record DesignTimeUnit(string ProjectFilePath, string ProjectDirect
     public ValueArray<string> MarkupErrors { get; init; } = ValueArray<string>.Empty;
 
     /// <summary>
+    /// Gets the assembly version of the compiler that a build of the project runs, which is that of the SDK or of a package, or <c>null</c> when it is not known.
+    /// That compiler does not run a source generator that was built for a newer one.
+    /// </summary>
+    public Version? CompilerVersion { get; init; }
+
+    /// <summary>
     /// Gives the project and the framework.
     /// </summary>
     /// <returns>The name of the project file and the framework.</returns>

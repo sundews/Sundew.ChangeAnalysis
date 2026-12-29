@@ -14,6 +14,8 @@ using System.Collections.Immutable;
 using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.CodeAnalysis;
@@ -29,7 +31,7 @@ using Sundew.ChangeAnalysis.Versioning.Packaging;
 /// Compiles the target frameworks of projects in memory from the compiler arguments of their design-time builds, as the compiler would compile them, with their source generators,
 /// and gives the metadata of the assemblies whose public API is compared. Nothing is written.
 /// A project of the repository that another one references is not built yet, so its assembly is not there: its compilation takes its place, and a source generator of the repository is
-/// compiled and loaded from memory. Analyzers that are not source generators do not change the API, and are not run.
+/// compiled and loaded from memory. Analyzers that are not source generators do not change the API, and are not run, and neither are source generators that the compiler of the build does not run.
 /// The type helper that the markup compiler of WPF generates for XAML is left out unless it is kept, see <see cref="XamlTypeHelper"/>.
 /// </summary>
 public sealed class DesignTimeCompiler
@@ -37,6 +39,7 @@ public sealed class DesignTimeCompiler
     private const int MaximumErrorsInReason = 3;
     private static readonly StringComparer PathComparer = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private static readonly EmitOptions MetadataOnly = new(metadataOnly: true);
+    private static readonly string CompilerAssemblyName = typeof(Compilation).Assembly.GetName().Name!;
     private static readonly string[] GeneratorFailureIds = ["CS8784", "CS8785"];
 
     private readonly Dictionary<string, DesignTimeUnit> unitsByOutput = new(PathComparer);
@@ -133,6 +136,26 @@ public sealed class DesignTimeCompiler
             .WithSpecificDiagnosticOptions(options.SpecificDiagnosticOptions.Where(x => x.Value != ReportDiagnostic.Error).ToImmutableDictionary()));
     }
 
+    private static Version? GetReferencedCompilerVersion(Stream image)
+    {
+        // The compiler looks at the references of the assembly of the generator itself, and only at this one.
+        try
+        {
+            using var peReader = new PEReader(image, PEStreamOptions.LeaveOpen);
+            if (!peReader.HasMetadata)
+            {
+                return null;
+            }
+
+            var metadata = peReader.GetMetadataReader();
+            return metadata.AssemblyReferences.Select(metadata.GetAssemblyReference).Where(x => metadata.StringComparer.Equals(x.Name, CompilerAssemblyName, ignoreCase: true)).Select(x => x.Version).Max();
+        }
+        catch (BadImageFormatException)
+        {
+            return null;
+        }
+    }
+
     private static R<ImmutableArray<ISourceGenerator>, string> CreateGenerators(Assembly assembly)
     {
         Type[] types;
@@ -189,15 +212,16 @@ public sealed class DesignTimeCompiler
     private async Task<UnitApi> GetApiAsync(DesignTimeUnit unit)
     {
         var compiled = await this.GetCompiledAsync(unit).ConfigureAwait(false);
+        var skippedGenerators = await this.GetSkippedGeneratorsAsync(unit).ConfigureAwait(false);
         if (compiled.Failure != null || compiled.Compilation == null)
         {
-            return new UnitApi.NotPredicted(unit, compiled.Failure ?? "it could not be compiled");
+            return new UnitApi.NotPredicted(unit, compiled.Failure ?? "it could not be compiled") { SkippedGenerators = skippedGenerators };
         }
 
         var image = await this.GetMetadataImageAsync(unit).ConfigureAwait(false);
         if (image.Image.IsDefault)
         {
-            return new UnitApi.NotPredicted(unit, $"the compiler reports errors: {image.Errors}");
+            return new UnitApi.NotPredicted(unit, $"the compiler reports errors: {image.Errors}") { SkippedGenerators = skippedGenerators };
         }
 
         // The projects that it references are not built, so their metadata goes with it, which the types of its API that come from them are read from.
@@ -223,7 +247,31 @@ public sealed class DesignTimeCompiler
             }
         }
 
-        return new UnitApi.Predicted(unit, image.Image, compiled.Generators) { References = references.ToValueArray() };
+        return new UnitApi.Predicted(unit, image.Image, compiled.Generators) { References = references.ToValueArray(), SkippedGenerators = skippedGenerators };
+    }
+
+    private async Task<ValueArray<string>> GetSkippedGeneratorsAsync(DesignTimeUnit unit)
+    {
+        // Also those of the projects that it references and of the source generators that it runs, whose sources it can depend on.
+        var skippedGenerators = new List<string>();
+        var visited = new HashSet<DesignTimeUnit>();
+        var queue = new Queue<DesignTimeUnit>([unit]);
+        while (queue.TryDequeue(out var next))
+        {
+            if (!visited.Add(next))
+            {
+                continue;
+            }
+
+            var compiled = await this.GetCompiledAsync(next).ConfigureAwait(false);
+            skippedGenerators.AddRange(compiled.SkippedGenerators);
+            foreach (var dependency in compiled.Siblings.Concat(compiled.GeneratorUnits))
+            {
+                queue.Enqueue(dependency);
+            }
+        }
+
+        return skippedGenerators.Distinct(StringComparer.Ordinal).ToValueArray();
     }
 
     private IEnumerable<DesignTimeUnit> GetReferencedUnits(DesignTimeUnit unit)
@@ -261,7 +309,10 @@ public sealed class DesignTimeCompiler
 
     private async Task<CompiledUnit> CompileAsync(DesignTimeUnit unit)
     {
-        CompiledUnit Fail(string reason) => new(unit, null, reason, ValueArray<string>.Empty, ValueArray<string>.Empty, ValueArray<DesignTimeUnit>.Empty);
+        var siblings = new List<DesignTimeUnit>();
+        var generatorUnits = new List<DesignTimeUnit>();
+        var skippedGenerators = new List<string>();
+        CompiledUnit Fail(string reason) => new(unit, null, reason, ValueArray<string>.Empty, ValueArray<string>.Empty, siblings.ToValueArray()) { GeneratorUnits = generatorUnits.ToValueArray(), SkippedGenerators = skippedGenerators.ToValueArray() };
 
         // A build compiles a project of another language with its own compiler, and a project that compiles nothing, such as one that only orders the build, has no arguments.
         if (!string.Equals(unit.Language, DesignTimeUnit.CSharp, StringComparison.OrdinalIgnoreCase))
@@ -289,12 +340,12 @@ public sealed class DesignTimeCompiler
         // A reference to a project of the repository is its compilation, since the project is not built yet.
         var metadataReferences = new List<MetadataReference>();
         var referencePaths = new List<string>();
-        var siblings = new List<DesignTimeUnit>();
         foreach (var reference in arguments.MetadataReferences)
         {
             var path = Path.GetFullPath(reference.Reference, unit.ProjectDirectory);
             if (this.unitsByOutput.TryGetValue(path, out var sibling) && sibling != unit)
             {
+                siblings.Add(sibling);
                 var compiledSibling = await this.GetCompiledAsync(sibling).ConfigureAwait(false);
                 if (compiledSibling.Compilation == null || compiledSibling.Failure != null)
                 {
@@ -302,7 +353,6 @@ public sealed class DesignTimeCompiler
                 }
 
                 metadataReferences.Add(compiledSibling.Compilation.ToMetadataReference(reference.Properties.Aliases, reference.Properties.EmbedInteropTypes));
-                siblings.Add(sibling);
             }
             else if (File.Exists(path))
             {
@@ -344,6 +394,7 @@ public sealed class DesignTimeCompiler
             GeneratorSet set;
             if (this.unitsByOutput.TryGetValue(path, out var generatorUnit) && generatorUnit != unit)
             {
+                generatorUnits.Add(generatorUnit);
                 set = await this.GetProjectGeneratorsAsync(generatorUnit).ConfigureAwait(false);
             }
             else if (File.Exists(path))
@@ -353,6 +404,17 @@ public sealed class DesignTimeCompiler
             else
             {
                 return Fail($"its analyzer '{path}' does not exist and is not built by a project that was evaluated");
+            }
+
+            // The compiler of the build only warns about a generator that was built for a newer compiler, and goes on without it, also when the compiler of sva is new enough to run it.
+            if (unit.CompilerVersion != null && set.CompilerVersion > unit.CompilerVersion)
+            {
+                if (set.Failure != null || !set.Generators.IsEmpty)
+                {
+                    skippedGenerators.Add($"The source generators of {generatorUnit?.ToString() ?? $"'{path}'"} were built for the compiler {set.CompilerVersion}, which is newer than the one of the build, {unit.CompilerVersion}, so the build does not run them (CS9057) and neither does the prediction.");
+                }
+
+                continue;
             }
 
             if (set.Failure != null)
@@ -396,7 +458,7 @@ public sealed class DesignTimeCompiler
             generatorNames = runResults.Where(x => x.GeneratedSources.Length > 0).Select(x => x.Generator.GetGeneratorType().FullName ?? x.Generator.GetGeneratorType().Name).Distinct(StringComparer.Ordinal).ToValueArray();
         }
 
-        return new CompiledUnit(unit, compilation, null, generatorNames, referencePaths.ToValueArray(), siblings.ToValueArray());
+        return new CompiledUnit(unit, compilation, null, generatorNames, referencePaths.ToValueArray(), siblings.ToValueArray()) { GeneratorUnits = generatorUnits.ToValueArray(), SkippedGenerators = skippedGenerators.ToValueArray() };
     }
 
     private GeneratorSet LoadGenerators(string path)
@@ -418,10 +480,12 @@ public sealed class DesignTimeCompiler
 
         try
         {
+            using var image = File.OpenRead(path);
+            var compilerVersion = GetReferencedCompilerVersion(image);
             var generators = reference.GetGenerators(LanguageNames.CSharp);
             return failures.Count > 0
-                ? new GeneratorSet([], $"the analyzer '{path}' could not be loaded: {string.Join("; ", failures)}")
-                : new GeneratorSet(generators, null);
+                ? new GeneratorSet([], $"the analyzer '{path}' could not be loaded: {string.Join("; ", failures)}") { CompilerVersion = compilerVersion }
+                : new GeneratorSet(generators, null) { CompilerVersion = compilerVersion };
         }
         catch (Exception exception) when (exception is IOException or BadImageFormatException or UnauthorizedAccessException)
         {
@@ -478,9 +542,11 @@ public sealed class DesignTimeCompiler
             return new GeneratorSet([], $"the source generator project {generatorUnit} could not be loaded: {exception.Message}");
         }
 
+        using var metadata = new MemoryStream(image, false);
+        var compilerVersion = GetReferencedCompilerVersion(metadata);
         return CreateGenerators(assembly).TryGet(out var generators, out var error)
-            ? new GeneratorSet(generators, null)
-            : new GeneratorSet([], $"the source generator project {generatorUnit} could not be loaded: {error}");
+            ? new GeneratorSet(generators, null) { CompilerVersion = compilerVersion }
+            : new GeneratorSet([], $"the source generator project {generatorUnit} could not be loaded: {error}") { CompilerVersion = compilerVersion };
     }
 
     private Task<byte[]?> GetFullImageAsync(DesignTimeUnit unit)
@@ -507,14 +573,31 @@ public sealed class DesignTimeCompiler
     /// <param name="Generators">The names of the source generators that made sources.</param>
     /// <param name="References">The full paths of the assemblies on disk that it references.</param>
     /// <param name="Siblings">The target frameworks of the projects that it references.</param>
-    private sealed record CompiledUnit(DesignTimeUnit Unit, CSharpCompilation? Compilation, string? Failure, ValueArray<string> Generators, ValueArray<string> References, ValueArray<DesignTimeUnit> Siblings);
+    private sealed record CompiledUnit(DesignTimeUnit Unit, CSharpCompilation? Compilation, string? Failure, ValueArray<string> Generators, ValueArray<string> References, ValueArray<DesignTimeUnit> Siblings)
+    {
+        /// <summary>
+        /// Gets the target frameworks of the projects that it references as analyzers.
+        /// </summary>
+        public ValueArray<DesignTimeUnit> GeneratorUnits { get; init; } = ValueArray<DesignTimeUnit>.Empty;
+
+        /// <summary>
+        /// Gets what tells about the source generators that the compiler of the build does not run.
+        /// </summary>
+        public ValueArray<string> SkippedGenerators { get; init; } = ValueArray<string>.Empty;
+    }
 
     /// <summary>
     /// The source generators of an analyzer, or why they could not be loaded.
     /// </summary>
     /// <param name="Generators">The generators.</param>
     /// <param name="Failure">Why they could not be loaded, or <c>null</c>.</param>
-    private sealed record GeneratorSet(ImmutableArray<ISourceGenerator> Generators, string? Failure);
+    private sealed record GeneratorSet(ImmutableArray<ISourceGenerator> Generators, string? Failure)
+    {
+        /// <summary>
+        /// Gets the version of the compiler that they were built for, or <c>null</c> when it is not known.
+        /// </summary>
+        public Version? CompilerVersion { get; init; }
+    }
 
     /// <summary>
     /// The metadata of the assembly of a target framework, or why it could not be emitted.

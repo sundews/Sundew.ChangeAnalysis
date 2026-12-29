@@ -34,7 +34,7 @@ public class ProtocolFixture
     [Test]
     public void Serialize_When_AResponseHasNoError_Then_TheErrorShouldBeLeftOut()
     {
-        var framework = new Protocol.DesignTimeTargetResult("net10.0", true, [], "C:/Shop", "Shop", "C:/Shop/bin/Shop.dll", null, ["/target:library", "Order.cs"], [], new Dictionary<string, string> { ["Newtonsoft.Json"] = "13.0.3" }, ["View.xaml(1,2): MC1000: Unknown build error"]);
+        var framework = new Protocol.DesignTimeTargetResult("net10.0", true, [], "C:/Shop", "Shop", "C:/Shop/bin/Shop.dll", null, ["/target:library", "Order.cs"], [], new Dictionary<string, string> { ["Newtonsoft.Json"] = "13.0.3" }, ["View.xaml(1,2): MC1000: Unknown build error"], "5.12.0.0");
         var response = new Protocol.HostResponse(3, null, new Protocol.DesignTimeBuildResponse("C:/Shop/obj/project.assets.json", true, [framework], [], "C#"));
 
         var line = JsonSerializer.Serialize(response, Protocol.Context.Default.HostResponse);
@@ -44,6 +44,7 @@ public class ProtocolFixture
         read.DesignTimeBuild!.Frameworks[0].CscCommandLineArgs.Should().Equal("/target:library", "Order.cs");
         read.DesignTimeBuild.Frameworks[0].PackageReferences.Should().ContainKey("Newtonsoft.Json");
         read.DesignTimeBuild.Frameworks[0].MarkupErrors.Should().Equal("View.xaml(1,2): MC1000: Unknown build error");
+        read.DesignTimeBuild.Frameworks[0].CompilerVersion.Should().Be("5.12.0.0");
         read.DesignTimeBuild.Language.Should().Be("C#");
     }
 }

@@ -17,6 +17,8 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
 using AwesomeAssertions;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Sundew.ChangeAnalysis.Versioning.Development.IntegrationTests;
 
 /// <summary>
@@ -135,6 +137,94 @@ public class PredictionApiFixture
         result.ExitCode.Should().Be(0, result.Error);
         result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
         result.Error.Should().Contain("ShopGenerator: initializing");
+    }
+
+    [Test]
+    [Arguments(false, "patch")]
+    [Arguments(true, "minor")]
+    public async Task Run_When_AGeneratorNeedsANewerCompilerThanTheSdkHas_Then_ItShouldOnlyRunWhenTheProjectIsBuiltWithANewerOne(bool hasCompilerOfItsOwn, string bump)
+    {
+        // The compiler that the tests run with is newer than the one of .NET 10, whose build only warns that it does not run the generator.
+        var sdk = await GetSdkAsync(10);
+        if (sdk == null)
+        {
+            Skip.Test("No SDK of .NET 10 is installed.");
+        }
+
+        var compiler = typeof(Compilation).Assembly.Location;
+        if (await GetCompilerVersionAsync(sdk) >= typeof(Compilation).Assembly.GetName().Version)
+        {
+            Skip.Test($"The compiler of the SDK {sdk} is not older than the one of the tests.");
+        }
+
+        using var compilerDirectory = new TemporaryDirectory();
+        using var release = new Release(items: GeneratorReference, setUp: repository =>
+        {
+            repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n");
+            WriteGenerator(repository, Generated, compiler);
+        });
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+        if (hasCompilerOfItsOwn)
+        {
+            WriteCompiler(compilerDirectory, File.ReadAllBytes(compiler));
+            release.Repository.Write("src/Shop/Directory.Build.props", CompilerProperty(compilerDirectory));
+        }
+
+        var result = await release.RunAsync();
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(bump + Environment.NewLine, result.Error);
+        if (hasCompilerOfItsOwn)
+        {
+            result.Error.Should().Contain("'Shop.Generated'").And.NotContain("CS9057");
+        }
+        else
+        {
+            result.Error.Should().NotContain("'Shop.Generated'").And.Contain("warning SVA1003: The source generators of Shop.Generators.csproj (net10.0) were built for the compiler").And.Contain("CS9057");
+        }
+    }
+
+    [Test]
+    [Arguments(false, "major")]
+    [Arguments(true, "minor")]
+    public async Task Run_When_OnlyOneSideIsBuiltWithACompilerThatDoesNotRunTheGenerator_Then_AWarningShouldTellWhich(bool isBase, string bump)
+    {
+        // The compiler of the project is older than the one that the generator was built for, before or after the change, so the API of the generator is only on the other side.
+        using var compilerDirectory = new TemporaryDirectory();
+        using var compilerImage = new MemoryStream();
+        CSharpCompilation.Create(
+            "Microsoft.CodeAnalysis",
+            [CSharpSyntaxTree.ParseText("[assembly: System.Reflection.AssemblyVersion(\"4.0.0.0\")]")],
+            [MetadataReference.CreateFromFile(typeof(object).Assembly.Location)],
+            new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary)).Emit(compilerImage).Success.Should().BeTrue();
+        WriteCompiler(compilerDirectory, compilerImage.ToArray());
+        const string propertiesPath = "src/Shop/Directory.Build.props";
+        const string noProperties = "<Project />\n";
+        using var release = new Release(
+            tag: false,
+            items: GeneratorReference,
+            setUp: repository =>
+            {
+                WriteGenerator(repository, Generated);
+                repository.Write(propertiesPath, isBase ? CompilerProperty(compilerDirectory) : noProperties);
+            });
+        var releaseCommit = release.Repository.Git("rev-parse", "HEAD").Trim();
+        release.Repository.Write(propertiesPath, isBase ? noProperties : CompilerProperty(compilerDirectory));
+        await release.PrepareAsync();
+
+        var result = await release.RunToolAsync("src", "--since", $"commit:{releaseCommit}", "--base-version", "1.0.0", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(bump + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("'Shop.Generated'").And.Contain("CS9057");
+        if (isBase)
+        {
+            result.Error.Should().Contain("warning SVA1003: At ").And.NotContain("warning SVA1003: The source generators of");
+        }
+        else
+        {
+            result.Error.Should().Contain("warning SVA1003: The source generators of").And.NotContain("warning SVA1003: At ");
+        }
     }
 
     [Test]
@@ -959,12 +1049,28 @@ public class PredictionApiFixture
             .And.NotContain("NU1101").And.NotContain("SVA1001");
     }
 
-    private static void WriteGenerator(Git.Development.IntegrationTests.TemporaryRepository repository, string generated)
+    private static void WriteGenerator(Git.Development.IntegrationTests.TemporaryRepository repository, string generated, string? compiler = null)
     {
         // The generator references an old compiler by its path, so that every SDK and sva run it and no package is needed to restore it.
-        var compiler = Path.GetFullPath(typeof(PredictionApiFixture).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(x => x.Key == "GeneratorCompilerPath").Value!);
+        compiler ??= Path.GetFullPath(typeof(PredictionApiFixture).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>().Single(x => x.Key == "GeneratorCompilerPath").Value!);
         repository.Write(GeneratorProjectPath, Release.Library("<IsPackable>false</IsPackable>", $"<Reference Include=\"Microsoft.CodeAnalysis\" HintPath=\"{compiler}\" Private=\"false\" />", version: null));
         repository.Write(GeneratorPath, GeneratorSource(generated));
+    }
+
+    private static void WriteCompiler(TemporaryDirectory directory, byte[] compiler)
+    {
+        // A project that names the folder is built with that compiler instead of the one of the SDK. MSBuild looks for the executable, which the prediction does not run.
+        foreach (var executable in new[] { "csc.dll", "csc.exe", "csc" })
+        {
+            File.WriteAllText(Path.Combine(directory.Path, executable), string.Empty);
+        }
+
+        File.WriteAllBytes(Path.Combine(directory.Path, "Microsoft.CodeAnalysis.dll"), compiler);
+    }
+
+    private static string CompilerProperty(TemporaryDirectory directory)
+    {
+        return $"<Project>\n  <PropertyGroup>\n    <CscToolPath>{directory.Path}</CscToolPath>\n  </PropertyGroup>\n</Project>\n";
     }
 
     private static void WriteVisualBasic(Git.Development.IntegrationTests.TemporaryRepository repository, bool isPackable)
@@ -1003,6 +1109,15 @@ public class PredictionApiFixture
             }
 
             """";
+    }
+
+    private static async Task<Version?> GetCompilerVersionAsync(string sdk)
+    {
+        using var process = Process.Start(new ProcessStartInfo("dotnet", "--list-sdks") { RedirectStandardOutput = true, UseShellExecute = false })!;
+        var output = await process.StandardOutput.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        var line = output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).First(x => x.StartsWith($"{sdk} [", StringComparison.Ordinal));
+        return AssemblyName.GetAssemblyName(Path.Combine(line[(sdk.Length + 2)..^1], sdk, "Roslyn", "bincore", "Microsoft.CodeAnalysis.dll")).Version;
     }
 
     private static async Task<string?> GetSdkAsync(int major)
