@@ -626,12 +626,17 @@ What only the compile in memory of `sva` has, and the build would not, does not 
 and errors that only that compile reports. The public API of that package is then not compared, which its findings and a warning (SVA1003) say, and in the result it has `apiCompared` `false` and the reason in `apiNote`.
 A warning (SVA1003) also says when the compiler of the SDK is newer than that of `sva`, and when a `global.json` in a folder below that of `--projects` chooses another SDK than the one that all projects are built with.
 
+The XAML of a WPF project is compiled by the design-time build, also with an SDK that only does so in Visual Studio, such as that of .NET 8, so targets of the project that hook into it run as well.
+When the XAML uses types of other projects of the repository, these are compiled first and written to the temporary folder of `sva`, where the markup compiler reads them. XAML that cannot be compiled does not fail the prediction:
+the public API of that package is not compared, and the warning has the errors of the markup compiler.
+
 What a prediction does not see, and the packages of the build do:
 * **What is packed from the output of the build**, such as the assemblies of analyzers, source generators and MSBuild tasks, or what targets add to the package during `dotnet pack`.
   A project that packs such files, such as with `IncludeBuildOutput` false and items packed from its output, has them without their content, because they are not there before the build, so their changes are not seen.
   The changes of its sources and of the files that it is built with are patch changes of its package instead, also when it packs nothing from its output, such as a package that only brings others, whose package from a build they do not change.
 * **The documentation file**, which the build writes from the comments: a change of a comment is a patch change instead.
 * **Targets that change the compiler arguments after `Compile` has its inputs**, such as by writing sources during the build, and analyzers that only the build runs. Source generators are run.
+* **What depends on the output paths of a project**, such as a constant that is only defined when `OutDir` or `TargetPath` has a certain value: these are in the temporary folder of `sva` during a prediction.
 * **A package whose API was not compared**, as above, has only its changed declarations, each a patch change that may change the API.
 * **Projects in other languages than C#**, such as VB and F#, which are not compiled: the public API of their packages is not compared, and neither is that of a package whose project references one for its assembly,
   which a warning (SVA1003) says. A project that is only built first, such as with `ReferenceOutputAssembly` false, plays no part, and neither does one that compiles nothing.

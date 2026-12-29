@@ -276,6 +276,216 @@ public class PredictionApiFixture
     }
 
     [Test]
+    [Arguments("release", "", "patch")]
+    [Arguments("sources", "", "patch")]
+    [Arguments("release", "public", "major")]
+    [Arguments("sources", "public", "major")]
+    public async Task Run_When_AnSdkOfDotnet8CompilesXaml_Then_WhatItGeneratesShouldBeCompared(string baseKind, string fieldModifier, string expectedBump)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.Test("WPF is built on Windows only.");
+        }
+
+        var sdk = await GetSdkAsync(8);
+        if (sdk == null)
+        {
+            Skip.Test("No SDK of .NET 8 is installed.");
+        }
+
+        static string View(string fieldModifier)
+        {
+            var modifier = fieldModifier.Length > 0 ? $" x:FieldModifier=\"{fieldModifier}\"" : string.Empty;
+            return $"<UserControl x:Class=\"Shop.View\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" xmlns:local=\"clr-namespace:Shop\">\n  <StackPanel>\n    <local:Inner x:Name=\"inner\" />\n    <Button x:Name=\"button\"{modifier} />\n  </StackPanel>\n</UserControl>\n";
+        }
+
+        using var release = new Release(
+            targetFrameworks: "net8.0-windows",
+            setUp: repository =>
+            {
+                repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n");
+                repository.Write(Release.LibraryProjectPath, Release.Library("<UseWPF>true</UseWPF>", targetFrameworks: "net8.0-windows"));
+
+                // A target that a project puts before the compiler finds the generated sources, as in a build.
+                repository.Write("src/Shop/Directory.Build.targets", "<Project>\n  <Target Name=\"CheckSources\" BeforeTargets=\"CoreCompile\">\n    <PropertyGroup><SourceNames>@(Compile->'%(Filename)')</SourceNames></PropertyGroup>\n    <Error Condition=\"!$(SourceNames.Contains('View.g'))\" Text=\"The XAML is not compiled yet.\" />\n  </Target>\n</Project>\n");
+                repository.Write("src/Shop/View.xaml", View(fieldModifier));
+                repository.Write("src/Shop/View.xaml.cs", "namespace Shop;\n\npublic class Inner : System.Windows.Controls.Control\n{\n}\n\npublic partial class View : System.Windows.Controls.UserControl\n{\n    public View() => this.InitializeComponent();\n}\n");
+            });
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+        release.Repository.Write("src/Shop/View.xaml", View(string.Empty));
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync("src", "--base", baseKind);
+
+        // That SDK only compiles the XAML of a design-time build in Visual Studio, and without it, InitializeComponent and the fields of the elements would be missing.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(expectedBump + Environment.NewLine, result.Error);
+        result.Error.Should().NotContain("InitializeComponent").And.NotContain("IComponentConnector").And.NotContain("GeneratedInternalTypeHelper");
+        if (expectedBump == "major")
+        {
+            result.Error.Should().Contain("Shop.View.button");
+        }
+
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    [Arguments(8, "release", "", "patch")]
+    [Arguments(8, "sources", "", "patch")]
+    [Arguments(8, "release", "src/Shop/View.xaml", "major")]
+    [Arguments(8, "sources", "src/Shop/View.xaml", "major")]
+    [Arguments(null, "release", "", "patch")]
+    [Arguments(null, "sources", "", "patch")]
+    [Arguments(null, "sources", "src/Shop/View.xaml", "major")]
+    [Arguments(null, "sources", "src/Shop.Controls/Fancy.xaml", "major")]
+    public async Task Run_When_XamlUsesTypesOfOtherProjects_Then_WhatItGeneratesShouldBeCompared(int? sdkMajor, string baseKind, string changedPath, string expectedBump)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.Test("WPF is built on Windows only.");
+        }
+
+        var sdk = sdkMajor is { } major ? await GetSdkAsync(major) : null;
+        if (sdkMajor != null && sdk == null)
+        {
+            Skip.Test($"No SDK of .NET {sdkMajor} is installed.");
+        }
+
+        // The XAML of each project uses a type of the one that it references, whose assembly the markup compiler reads, and none of them is built.
+        var framework = sdkMajor == null ? "net10.0-windows" : $"net{sdkMajor}.0-windows";
+        const string button = "<Button x:Name=\"button\" x:FieldModifier=\"public\" />";
+        const string header = "xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"";
+        static string CodeBehind(string @namespace, string name) => $"namespace {@namespace};\n\npublic partial class {name} : System.Windows.Controls.UserControl\n{{\n    public {name}() => this.InitializeComponent();\n}}\n";
+        using var release = new Release(
+            targetFrameworks: framework,
+            setUp: repository =>
+            {
+                if (sdk != null)
+                {
+                    repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n");
+                }
+
+                repository.Write("src/Shop.Core/Shop.Core.csproj", Release.Library(targetFrameworks: framework));
+                repository.Write("src/Shop.Core/Money.cs", "namespace Shop.Core;\n\npublic class Money\n{\n    public int Amount { get; set; }\n}\n");
+                repository.Write("src/Shop.Controls/Shop.Controls.csproj", Release.Library("<UseWPF>true</UseWPF>", "<ProjectReference Include=\"..\\Shop.Core\\Shop.Core.csproj\" />", framework));
+                repository.Write("src/Shop.Controls/Fancy.xaml", $"<UserControl x:Class=\"Shop.Controls.Fancy\" {header} xmlns:core=\"clr-namespace:Shop.Core;assembly=Shop.Core\">\n  <UserControl.Resources><core:Money x:Key=\"money\" Amount=\"1\" /></UserControl.Resources>\n  {button}\n</UserControl>\n");
+                repository.Write("src/Shop.Controls/Fancy.xaml.cs", CodeBehind("Shop.Controls", "Fancy"));
+                repository.Write(Release.LibraryProjectPath, Release.Library("<UseWPF>true</UseWPF>", "<ProjectReference Include=\"..\\Shop.Controls\\Shop.Controls.csproj\" />", framework));
+                repository.Write("src/Shop/View.xaml", $"<UserControl x:Class=\"Shop.View\" {header} xmlns:controls=\"clr-namespace:Shop.Controls;assembly=Shop.Controls\">\n  <StackPanel>\n    <controls:Fancy x:Name=\"fancy\" />\n    {button}\n  </StackPanel>\n</UserControl>\n");
+                repository.Write("src/Shop/View.xaml.cs", CodeBehind("Shop", "View"));
+            });
+        release.Repository.Write(Release.OrderPath, Release.Order.Replace("=> 1;", "=> 2;"));
+        if (changedPath.Length > 0)
+        {
+            release.Repository.Write(changedPath, File.ReadAllText(release.Repository.GetPath(changedPath)).Replace(button, "<Button x:Name=\"button\" />"));
+        }
+
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync("src", "--base", baseKind);
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be(expectedBump + Environment.NewLine, result.Error);
+        result.Error.Should().NotContain("InitializeComponent").And.NotContain("IComponentConnector").And.NotContain("MC1000");
+        if (changedPath.Length > 0)
+        {
+            result.Error.Should().Contain(changedPath.Contains("Controls") ? "Shop.Controls.Fancy.button" : "Shop.View.button");
+        }
+
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("packages").EnumerateArray().Should().OnlyContain(x => x.GetProperty("apiCompared").GetBoolean());
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    [Arguments(8, "<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>", "")]
+    [Arguments(8, "<WarningsAsErrors>MC3074;MC1000;nullable</WarningsAsErrors>", "")]
+    [Arguments(null, "<MSBuildTreatWarningsAsErrors>true</MSBuildTreatWarningsAsErrors>", "")]
+    [Arguments(null, "<WarningsAsErrors>MC3074;MC1000;nullable</WarningsAsErrors>", "")]
+    [Arguments(null, "<TreatWarningsAsErrors>true</TreatWarningsAsErrors>", "")]
+    [Arguments(null, "", "<OutDir>$(MSBuildProjectDirectory)\\bin\\own\\</OutDir><TargetPath>$(MSBuildProjectDirectory)\\bin\\own\\Shop.Controls.dll</TargetPath>")]
+    [Arguments(null, "<MSBuildWarningsAsErrors>MC3074;MC1000</MSBuildWarningsAsErrors><MSBuildWarningsNotAsErrors>CS0168</MSBuildWarningsNotAsErrors>", "")]
+    public async Task Run_When_ProjectsWithXamlSetPropertiesOfTheBuild_Then_WhatItGeneratesShouldBeCompared(int? sdkMajor, string properties, string referencedProperties)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.Test("WPF is built on Windows only.");
+        }
+
+        var sdk = sdkMajor is { } major ? await GetSdkAsync(major) : null;
+        if (sdkMajor != null && sdk == null)
+        {
+            Skip.Test($"No SDK of .NET {sdkMajor} is installed.");
+        }
+
+        var framework = sdkMajor == null ? "net10.0-windows" : $"net{sdkMajor}.0-windows";
+        const string modifier = " x:FieldModifier=\"public\"";
+        const string view = "<UserControl x:Class=\"Shop.View\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" xmlns:controls=\"clr-namespace:Shop.Controls;assembly=Shop.Controls\">\n  <controls:Fancy x:Name=\"fancy\"" + modifier + " />\n</UserControl>\n";
+        using var release = new Release(
+            targetFrameworks: framework,
+            setUp: repository =>
+            {
+                if (sdk != null)
+                {
+                    repository.Write("global.json", $"{{\n  \"sdk\": {{\n    \"version\": \"{sdk}\",\n    \"rollForward\": \"disable\"\n  }}\n}}\n");
+                }
+
+                repository.Write("src/Shop.Controls/Shop.Controls.csproj", Release.Library("<UseWPF>true</UseWPF>" + referencedProperties, targetFrameworks: framework));
+                if (properties.Contains("<MSBuildTreatWarningsAsErrors>"))
+                {
+                    // The project still finds what it sets, when it is evaluated and when it is built.
+                    repository.Write("src/Shop/Directory.Build.targets", "<Project>\n  <PropertyGroup><Seen>$(MSBuildTreatWarningsAsErrors)</Seen></PropertyGroup>\n  <Target Name=\"CheckProperty\" BeforeTargets=\"CoreCompile\">\n    <Error Condition=\"'$(Seen)' != 'true' or '$(MSBuildTreatWarningsAsErrors)' != 'true'\" Text=\"The property of the project was replaced.\" />\n  </Target>\n</Project>\n");
+                }
+
+                repository.Write("src/Shop.Controls/Fancy.cs", "namespace Shop.Controls;\n\npublic class Fancy : System.Windows.Controls.Button\n{\n}\n");
+                repository.Write(Release.LibraryProjectPath, Release.Library("<UseWPF>true</UseWPF>" + properties, "<ProjectReference Include=\"..\\Shop.Controls\\Shop.Controls.csproj\" />", framework));
+                repository.Write("src/Shop/View.xaml", view);
+                repository.Write("src/Shop/View.xaml.cs", "namespace Shop;\n\npublic partial class View : System.Windows.Controls.UserControl\n{\n    public View() => this.InitializeComponent();\n}\n");
+            });
+        release.Repository.Write("src/Shop/View.xaml", view.Replace(modifier, string.Empty));
+        await release.PrepareAsync();
+        var before = Snapshot(release.Repository.Path);
+
+        var result = await release.RunToolAsync("src", "--base", "sources");
+
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("major" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("Shop.View.fancy").And.NotContain("XAML could not be compiled");
+        Snapshot(release.Repository.Path).Should().Equal(before);
+    }
+
+    [Test]
+    public async Task Run_When_XamlCannotBeCompiled_Then_TheApiShouldNotBeCompared()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Skip.Test("WPF is built on Windows only.");
+        }
+
+        const string view = "<UserControl x:Class=\"Shop.View\" xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\">\n  <Button />\n</UserControl>\n";
+        using var release = new Release(
+            targetFrameworks: "net10.0-windows",
+            setUp: repository =>
+            {
+                repository.Write(Release.LibraryProjectPath, Release.Library("<UseWPF>true</UseWPF>", targetFrameworks: "net10.0-windows"));
+                repository.Write("src/Shop/View.xaml", view);
+                repository.Write("src/Shop/View.xaml.cs", "namespace Shop;\n\npublic partial class View : System.Windows.Controls.UserControl\n{\n    public View() => this.InitializeComponent();\n}\n");
+            });
+        release.Repository.Write("src/Shop/View.xaml", view.Replace("<Button />", "<Buton />"));
+
+        var result = await release.RunAsync();
+
+        // A design-time build goes on without what the XAML generates, which would be told as removed.
+        result.ExitCode.Should().Be(0, result.Error);
+        result.Output.Should().Be("patch" + Environment.NewLine, result.Error);
+        result.Error.Should().Contain("warning SVA1003").And.Contain("its XAML could not be compiled").And.Contain("MC3074").And.Contain("Buton").And.NotContain("InitializeComponent()' was removed");
+        using var resultFile = JsonDocument.Parse(File.ReadAllText(release.ResultFilePath));
+        resultFile.RootElement.GetProperty("packages")[0].GetProperty("apiCompared").GetBoolean().Should().BeFalse();
+    }
+
+    [Test]
     public async Task Run_When_GlobalJsonPinsAnSdkOfDotnet8_Then_ThePredictionShouldUseIt()
     {
         var sdk = await GetSdkAsync(8);

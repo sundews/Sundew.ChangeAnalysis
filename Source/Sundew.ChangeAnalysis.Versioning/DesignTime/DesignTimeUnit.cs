@@ -45,6 +45,11 @@ public sealed record DesignTimeUnit(string ProjectFilePath, string ProjectDirect
     public ImmutableDictionary<string, string> PackageReferences { get; init; } = ImmutableDictionary.Create<string, string>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
+    /// Gets what the markup compiler of WPF reported when it failed on the XAML of the project, which does not fail a design-time build: the arguments then lack sources that it generates.
+    /// </summary>
+    public ValueArray<string> MarkupErrors { get; init; } = ValueArray<string>.Empty;
+
+    /// <summary>
     /// Gives the project and the framework.
     /// </summary>
     /// <returns>The name of the project file and the framework.</returns>

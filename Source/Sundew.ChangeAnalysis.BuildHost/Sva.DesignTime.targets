@@ -3,6 +3,7 @@
     Imported before Microsoft.Common.CurrentVersion.targets sets the paths, as CustomBeforeMicrosoftCommonTargets, see Sva.DesignTime.props, and after the .user file of the project.
     What a design-time build writes to the intermediate and output folders goes to a folder of sva's own, so that nothing in the repository is written, not even an empty folder:
     the hash of the path of the project keeps two projects of the same name apart. A project that references another asks it for its paths with the same properties, so it gets these.
+    The paths of the assembly are cleared, since the common targets only set them to a file of the output folder when the project does not set them.
     The file that was set as CustomBeforeMicrosoftCommonTargets before, if any, is imported as well, and so is one that the project only sets when there is none, which the host found by evaluating it without these files.
   -->
   <PropertyGroup>
@@ -11,7 +12,32 @@
     <IntermediateOutputPath>$(_SvaProjectRoot)obj\$(Configuration)\$(TargetFramework)\</IntermediateOutputPath>
     <OutputPath>$(_SvaProjectRoot)bin\$(Configuration)\$(TargetFramework)\</OutputPath>
     <OutDir>$(OutputPath)</OutDir>
+    <TargetPath></TargetPath>
+    <TargetRefPath></TargetRefPath>
   </PropertyGroup>
   <Import Project="$(SvaChainedCustomBeforeMicrosoftCommonTargets)" Condition="Exists('$(SvaChainedCustomBeforeMicrosoftCommonTargets)')" />
   <Import Project="$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)" Condition="'$(SvaEvaluatedProject)' == '$(MSBuildProjectFullPath)' and '$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)' != '' and '$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)' != '$(SvaChainedCustomBeforeMicrosoftCommonTargets)' and Exists('$(SvaEvaluatedCustomBeforeMicrosoftCommonTargets)')" />
+  <!--
+    The WPF targets of the SDKs before .NET 10 only compile the XAML of a design-time build in Visual Studio, so what it generates, such as InitializeComponent and the fields of the elements, would be missing.
+    The later SDKs add it to the same property, so it runs before the targets that a project puts before CoreCompile, as in a build.
+    The WPF targets are not imported yet here, but the condition is evaluated when the target runs: it tells that they are, and that they do not compile the XAML themselves.
+  -->
+  <PropertyGroup>
+    <CoreCompileDependsOn>SvaCompileMarkup;$(CoreCompileDependsOn)</CoreCompileDependsOn>
+  </PropertyGroup>
+  <!--
+    The markup compiler fails when the XAML uses a type of a referenced project, whose assembly is not built, and sva then builds the project again with that assembly.
+    A design-time build goes on with its errors as warnings, so a project that makes MSBuild treat warnings as errors does not get errors for these.
+    A code that is listed as an error is one also when it is listed as none, so the codes of the markup compiler are replaced in that list with one that nothing reports. Other codes and MSBuildTreatWarningsAsErrors stay.
+    The common targets set both properties from those of the compiler, which are not changed, when they are empty.
+  -->
+  <PropertyGroup>
+    <MSBuildWarningsNotAsErrors Condition="'$(MSBuildWarningsNotAsErrors)' == ''">$(WarningsNotAsErrors)</MSBuildWarningsNotAsErrors>
+    <MSBuildWarningsNotAsErrors>$(MSBuildWarningsNotAsErrors);$(SvaMarkupWarnings)</MSBuildWarningsNotAsErrors>
+    <MSBuildWarningsAsErrors Condition="'$(MSBuildWarningsAsErrors)' == ''">$(WarningsAsErrors)</MSBuildWarningsAsErrors>
+    <MSBuildWarningsAsErrors>$([System.Text.RegularExpressions.Regex]::Replace($(MSBuildWarningsAsErrors), '(?i)MC[0-9]{4}', 'SVA0000'))</MSBuildWarningsAsErrors>
+  </PropertyGroup>
+  <Target Name="SvaCompileMarkup"
+          DependsOnTargets="DesignTimeMarkupCompilation"
+          Condition="'$(_PresentationBuildTasksAssembly)' != '' and $(PrepareResourcesDependsOn.Contains('MarkupCompilePass1')) and !$(CoreCompileDependsOn.Contains('DesignTimeMarkupCompilation'))" />
 </Project>

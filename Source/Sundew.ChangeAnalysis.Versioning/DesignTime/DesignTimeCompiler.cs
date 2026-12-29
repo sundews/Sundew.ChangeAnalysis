@@ -95,10 +95,32 @@ public sealed class DesignTimeCompiler
         return results.ToValueArray();
     }
 
+    /// <summary>
+    /// Compiles the projects of the repository that target frameworks reference, also through others, and gives the metadata of their assemblies,
+    /// for a task of a build that reads the assemblies of the projects that a project references, such as the markup compiler of WPF.
+    /// </summary>
+    /// <param name="units">The target frameworks of the projects, with those of the projects that they reference, also as analyzers.</param>
+    /// <param name="referencingUnits">The target frameworks whose references are wanted, which are not compiled.</param>
+    /// <param name="keepsXamlTypeHelper">Whether the assembly of a target framework has the type helper of WPF, see <see cref="CompileAsync(IReadOnlyList{DesignTimeUnit}, IReadOnlyList{DesignTimeUnit}, Func{DesignTimeUnit, bool}, CancellationToken)"/>.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    /// <returns>The metadata of each target framework that is referenced. One that could not be compiled is left out.</returns>
+    public static async Task<ValueArray<(DesignTimeUnit Unit, ImmutableArray<byte> Image)>> CompileReferencesAsync(IReadOnlyList<DesignTimeUnit> units, IReadOnlyList<DesignTimeUnit> referencingUnits, Func<DesignTimeUnit, bool> keepsXamlTypeHelper, CancellationToken cancellationToken = default)
+    {
+        var compiler = new DesignTimeCompiler(units, keepsXamlTypeHelper, cancellationToken);
+        var referencedUnits = referencingUnits.SelectMany(compiler.GetReferencedUnits).Distinct().ToList();
+        var images = await Task.WhenAll(referencedUnits.Select(async x => (Unit: x, (await compiler.GetMetadataImageAsync(x).ConfigureAwait(false)).Image))).ConfigureAwait(false);
+        return images.Where(x => !x.Image.IsDefault).ToValueArray();
+    }
+
     private static string Describe(IEnumerable<Diagnostic> errors)
     {
+        return Describe(errors.Select(x => x.ToString()));
+    }
+
+    private static string Describe(IEnumerable<string> errors)
+    {
         var list = errors.ToList();
-        var shown = string.Join("; ", list.Take(MaximumErrorsInReason).Select(x => x.ToString()));
+        var shown = string.Join("; ", list.Take(MaximumErrorsInReason));
         return list.Count > MaximumErrorsInReason ? $"{shown} and {list.Count - MaximumErrorsInReason} more" : shown;
     }
 
@@ -204,6 +226,15 @@ public sealed class DesignTimeCompiler
         return new UnitApi.Predicted(unit, image.Image, compiled.Generators) { References = references.ToValueArray() };
     }
 
+    private IEnumerable<DesignTimeUnit> GetReferencedUnits(DesignTimeUnit unit)
+    {
+        // The arguments also have the projects that are referenced through others.
+        return CSharpCommandLineParser.Default.Parse(unit.CommandLineArguments, unit.ProjectDirectory, sdkDirectory: null).MetadataReferences
+            .Select(x => this.unitsByOutput.GetValueOrDefault(Path.GetFullPath(x.Reference, unit.ProjectDirectory)))
+            .OfType<DesignTimeUnit>()
+            .Where(x => x != unit);
+    }
+
     private Task<MetadataImage> GetMetadataImageAsync(DesignTimeUnit unit)
     {
         return this.metadataImages.GetOrAdd(unit, x => new Lazy<Task<MetadataImage>>(async () =>
@@ -241,6 +272,12 @@ public sealed class DesignTimeCompiler
         if (unit.CommandLineArguments.Count == 0)
         {
             return Fail("MSBuild gave no compiler arguments for it, as for a project that compiles nothing");
+        }
+
+        // Without what the markup compiler generates, such as InitializeComponent, the classes of the XAML are not those of a build.
+        if (unit.MarkupErrors.Count > 0)
+        {
+            return Fail($"its XAML could not be compiled: {Describe(unit.MarkupErrors)}");
         }
 
         var arguments = CSharpCommandLineParser.Default.Parse(unit.CommandLineArguments, unit.ProjectDirectory, sdkDirectory: null);

@@ -46,7 +46,11 @@ internal sealed class DesignTimeBuilds
     private const string PackageVersionItem = "PackageVersion";
     private const string VersionMetadata = "Version";
     private const string VersionOverrideMetadata = "VersionOverride";
+    private const string MarkupWarnings = "SvaMarkupWarnings";
     private static readonly string[] CompileTargets = ["Compile"];
+
+    // The codes of the markup compiler of WPF, which has at most 200 from each thousand, except from 4000. MSBuild knows no pattern for them.
+    private static readonly string MarkupWarningCodes = string.Join(';', Enumerable.Range(1, 8).SelectMany(x => Enumerable.Range(x * 1000, x == 4 ? 1000 : 200)).Select(x => $"MC{x}"));
 
     private readonly ProjectCollection collection;
     private readonly EvaluationContext evaluationContext;
@@ -100,6 +104,7 @@ internal sealed class DesignTimeBuilds
         var hostProperties = new Dictionary<string, string>
         {
             [ChainedCustomBeforeMicrosoftCommonProps] = GetValue(outer, CustomBeforeMicrosoftCommonProps) ?? string.Empty,
+            [MarkupWarnings] = MarkupWarningCodes,
             [EvaluatedProject] = outer.FullPath,
             [EvaluatedCustomBeforeMicrosoftCommonTargets] = GetValue(outer, "CustomBeforeMicrosoftCommonTargets") ?? string.Empty,
             [EvaluatedCustomBeforeLanguageTargets] = GetValue(outer, language == CSharp ? "CustomBeforeMicrosoftCSharpTargets" : "CustomBeforeMicrosoftVisualBasicTargets") ?? string.Empty,
@@ -167,11 +172,11 @@ internal sealed class DesignTimeBuilds
         return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     }
 
-    private static Protocol.DesignTimeTargetResult Read(ProjectInstance? state, string targetFramework, string projectDirectory, bool succeeded, string[] errors)
+    private static Protocol.DesignTimeTargetResult Read(ProjectInstance? state, string targetFramework, string projectDirectory, bool succeeded, string[] errors, string[] markupErrors)
     {
         if (state == null)
         {
-            return new Protocol.DesignTimeTargetResult(targetFramework, false, errors, projectDirectory, string.Empty, string.Empty, null, [], [], []);
+            return new Protocol.DesignTimeTargetResult(targetFramework, false, errors, projectDirectory, string.Empty, string.Empty, null, [], [], [], markupErrors);
         }
 
         // The state of a build on another node knows no directory of the project, so paths are made full from the one the project evaluates.
@@ -203,7 +208,8 @@ internal sealed class DesignTimeBuilds
             GetPath("TargetRefPath"),
             state.GetItems(ArgumentsItem).Select(x => x.EvaluatedInclude).ToArray(),
             state.GetItems(ProjectReferenceItem).Select(x => Path.GetFullPath(x.EvaluatedInclude, directory)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
-            packageReferences);
+            packageReferences,
+            markupErrors);
     }
 
     private Protocol.DesignTimeTargetResult Evaluate(Protocol.DesignTimeBuildRequest request, string targetFramework, IReadOnlyDictionary<string, string> hostProperties, string projectDirectory)
@@ -220,11 +226,11 @@ internal sealed class DesignTimeBuilds
         try
         {
             var instance = ProjectInstance.FromFile(request.ProjectFilePath, new ProjectOptions { GlobalProperties = properties, ProjectCollection = this.collection, EvaluationContext = this.evaluationContext });
-            return Read(instance, targetFramework, projectDirectory, true, []) with { ProjectReferences = [] };
+            return Read(instance, targetFramework, projectDirectory, true, [], []) with { ProjectReferences = [] };
         }
         catch (InvalidProjectFileException exception)
         {
-            return Read(null, targetFramework, projectDirectory, false, [exception.Message]);
+            return Read(null, targetFramework, projectDirectory, false, [exception.Message], []);
         }
     }
 
@@ -240,12 +246,13 @@ internal sealed class DesignTimeBuilds
                     var result = done.BuildResult;
                     var succeeded = result?.OverallResult == BuildResultCode.Success;
                     var errors = this.logger.TakeErrors(done.SubmissionId);
+                    var markupErrors = this.logger.TakeMarkupErrors(done.SubmissionId);
                     if (!succeeded && errors.Length == 0)
                     {
                         errors = [result?.Exception?.Message ?? $"The design-time build of {targetFramework} failed without an error."];
                     }
 
-                    completion.SetResult(Read(result?.ProjectStateAfterBuild, targetFramework, projectDirectory, succeeded, errors));
+                    completion.SetResult(Read(result?.ProjectStateAfterBuild, targetFramework, projectDirectory, succeeded, errors, markupErrors));
                 }
                 catch (Exception exception)
                 {

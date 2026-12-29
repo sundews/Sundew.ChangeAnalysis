@@ -532,8 +532,13 @@ internal static class Program
             next = built.Values.SelectMany(x => x.Units).SelectMany(x => x.ProjectReferences).Where(x => !built.ContainsKey(x) && File.Exists(x)).Distinct(PathComparer).ToList();
         }
 
-        var units = built.Values.SelectMany(x => x.Units).ToList();
-        var apiUnits = apiProjects.SelectMany(x => built[x].Units).ToList();
+        if (!(await XamlReferences.CompleteAsync(runner, globalProperties, built, keepsXamlTypeHelper, cancellationToken).ConfigureAwait(false)).TryGet(out var completed, out var xamlError))
+        {
+            return R.Error(xamlError.Message);
+        }
+
+        var units = completed.Values.SelectMany(x => x.Units).ToList();
+        var apiUnits = apiProjects.SelectMany(x => completed[x].Units).ToList();
         return R.Success(await DesignTimeCompiler.CompileAsync(units, apiUnits, keepsXamlTypeHelper, cancellationToken).ConfigureAwait(false));
     }
 

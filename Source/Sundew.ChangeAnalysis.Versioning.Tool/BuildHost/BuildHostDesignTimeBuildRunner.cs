@@ -86,6 +86,7 @@ internal sealed class BuildHostDesignTimeBuildRunner : IDesignTimeBuildRunner
                 Language = build.Language ?? DesignTimeUnit.CSharp,
                 ProjectReferences = framework.ProjectReferences.ToValueArray(),
                 PackageReferences = framework.PackageReferences.ToImmutableDictionary(StringComparer.OrdinalIgnoreCase),
+                MarkupErrors = framework.MarkupErrors.ToValueArray(),
             });
         }
 

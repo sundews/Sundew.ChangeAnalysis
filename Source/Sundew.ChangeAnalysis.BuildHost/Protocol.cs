@@ -83,6 +83,7 @@ internal static partial class Protocol
     /// <param name="CscCommandLineArgs">The arguments of the compiler.</param>
     /// <param name="ProjectReferences">The full paths of the projects that the project references, with those that it only references as analyzers.</param>
     /// <param name="PackageReferences">The versions of the packages that the project references, by their ids, as the project gives them to a restore.</param>
+    /// <param name="MarkupErrors">What the markup compiler of WPF reported when it failed, which does not fail the build: the arguments then lack sources that it generates.</param>
     internal sealed record DesignTimeTargetResult(
         string TargetFramework,
         bool Succeeded,
@@ -93,7 +94,8 @@ internal static partial class Protocol
         string? TargetRefPath,
         string[] CscCommandLineArgs,
         string[] ProjectReferences,
-        Dictionary<string, string> PackageReferences);
+        Dictionary<string, string> PackageReferences,
+        string[] MarkupErrors);
 
     /// <summary>
     /// The serialization of the messages, without reflection.
